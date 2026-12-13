@@ -34,11 +34,9 @@ export function SegmentedControl<T extends string>({
     const container = containerRef.current;
     const activeBtn = btnRefs.current.get(value);
     if (!container || !activeBtn) return;
-    const cRect = container.getBoundingClientRect();
-    const bRect = activeBtn.getBoundingClientRect();
     setPill({
-      left: bRect.left - cRect.left,
-      width: bRect.width,
+      left: activeBtn.offsetLeft,
+      width: activeBtn.offsetWidth,
       ready: true,
     });
   };

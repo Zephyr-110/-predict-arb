@@ -942,7 +942,20 @@ body {
 
 @media (max-width: 1024px) {
   .mid-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .panel,
+  .panel-body-fade,
+  .table-block,
+  .cal-chart-block,
+  .kills-block,
+  .drift-wrap,
+  .cal-side-stack,
+  .chart-wrap,
+  .gamma-hero-card,
+  .kill-card {
+    min-width: 0;
+    max-width: 100%;
   }
   .top-metrics-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -953,36 +966,368 @@ body {
 }
 
 @media (max-width: 640px) {
+  html,
+  body {
+    overflow-x: clip;
+  }
   .shell {
-    padding: 10px;
+    padding: max(10px, env(safe-area-inset-top)) max(10px, env(safe-area-inset-right))
+      max(18px, env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left));
+    gap: 10px;
+    overflow-x: clip;
+  }
+
+  /* Layer 1: Top status bar — 2-column grid, zero truncation, >=13px labels & >=16px values */
+  .top-bar {
+    padding: 12px;
+  }
+  .top-bar-head {
+    gap: 8px 10px;
+    margin-bottom: 10px;
+  }
+  .brand-group {
+    gap: 8px;
+    min-width: 0;
+  }
+  .brand-title {
+    font-size: 16px;
+  }
+  .brand-ver {
+    font-size: 13px;
+    padding: 3px 8px;
+  }
+  .status-pill {
+    font-size: 13px;
+    padding: 5px 11px;
+    max-width: 100%;
+  }
+  .top-bar-actions {
+    flex-wrap: wrap;
+    gap: 8px;
+    min-width: 0;
+  }
+  .chip {
+    font-size: 13px;
+    padding: 5px 9px;
+  }
+  .icon-btn {
+    width: 40px;
+    height: 40px;
+    min-width: 40px;
+    min-height: 40px;
+    border-radius: 9px;
+  }
+  .icon-btn svg {
+    width: 16px;
+    height: 16px;
+  }
+  .top-empty {
+    font-size: 13px;
+    line-height: 1.5;
+  }
+  .top-metrics-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .top-metric {
+    padding: 10px 11px;
+    gap: 5px;
+  }
+  /* Span the widest pair (sigma_fast / sigma_slow) full width to eliminate truncation & orphan card */
+  .top-metric:nth-child(5) {
+    grid-column: 1 / -1;
+  }
+  .metric-label {
+    font-size: 13px;
+    line-height: 1.3;
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+  }
+  .metric-value {
+    font-size: 16px;
+    line-height: 1.25;
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    overflow-wrap: break-word;
+  }
+  .metric-sub {
+    font-size: 13px;
+    line-height: 1.35;
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    overflow-wrap: break-word;
+  }
+  .metric-badge {
+    font-size: 16px;
+    line-height: 1.25;
+    flex-wrap: wrap;
+  }
+
+  /* Layers 2 & 3: Signals & Calibration single-column stack */
+  .panel {
+    padding: 12px;
+    gap: 12px;
+    overflow-x: clip;
+  }
+  .panel-head {
+    flex-direction: column;
+    align-items: stretch;
     gap: 10px;
   }
-  .panel {
-    padding: 13px;
+  .panel-head .status-pill {
+    align-self: flex-start;
   }
+  .panel-title {
+    font-size: 17px;
+  }
+  .panel-desc {
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  .panel-body-fade {
+    gap: 12px;
+  }
+
+  /* Segmented controls: >=40px tap height, smooth internal horizontal scroll when needed */
+  .seg-control {
+    display: flex;
+    width: 100%;
+    max-width: 100%;
+    padding: 4px;
+    gap: 3px;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior-x: contain;
+  }
+  .seg-pill {
+    top: 4px;
+    bottom: 4px;
+  }
+  .seg-btn {
+    flex: 1 0 auto;
+    justify-content: center;
+    min-height: 40px;
+    padding: 8px 11px;
+    font-size: 13px;
+  }
+  .seg-count {
+    font-size: 13px;
+  }
+
+  /* KPI cards */
   .kpi-grid-3 {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
   }
-  .micro-split-grid {
-    grid-template-columns: 1fr;
+  .kpi-card {
+    padding: 10px 11px;
+    gap: 5px;
   }
-  .cal-hero-grid {
-    grid-template-columns: 1fr;
+  .kpi-val {
+    font-size: 17px;
+    line-height: 1.25;
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    overflow-wrap: break-word;
   }
-  .gamma-big {
-    font-size: 34px;
+  .kpi-inline-sub {
+    font-size: 13px;
   }
-  .kills-grid {
-    grid-template-columns: 1fr;
+
+  /* Charts & tooltips */
+  .chart-wrap {
+    padding: 11px;
+    gap: 8px;
   }
-  .health-bar {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    padding: 12px;
+  .chart-title {
+    font-size: 14px;
+    line-height: 1.35;
+  }
+  .chart-sub,
+  .chart-legend-row {
+    font-size: 13px;
+  }
+  .chart-legend-row {
+    gap: 8px 12px;
+  }
+  .svg-stage {
+    overflow: hidden;
+  }
+  .axis-label {
+    font-size: 12px;
+  }
+  .chart-tooltip {
+    left: 50% !important;
+    transform: translateX(-50%);
+    max-width: calc(100% - 12px);
+    font-size: 13px;
+  }
+  .chart-empty,
+  .table-empty {
+    font-size: 13px;
+    padding: 16px 12px;
+  }
+
+  /* Tables: strictly contained horizontal scroll, >=13px text */
+  .table-block-head {
+    gap: 8px;
+  }
+  .table-scroll,
+  .tau-table-wrap {
+    width: 100%;
+    max-width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior-x: contain;
+  }
+  .data-table {
+    font-size: 13px;
   }
   .data-table thead th,
   .data-table tbody td {
-    padding: 7px 7px;
-    font-size: 11.5px;
+    padding: 9px 10px;
+    font-size: 13px;
+  }
+  .side-tag,
+  .fill-tag {
+    font-size: 13px;
+  }
+
+  /* Micro diagnostics & rolling drift */
+  .micro-split-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+  .micro-rows {
+    font-size: 13px;
+    gap: 8px;
+  }
+  .micro-row {
+    flex-wrap: wrap;
+    align-items: baseline;
+    row-gap: 2px;
+  }
+  .drift-foot {
+    font-size: 13px;
+    line-height: 1.5;
+    padding: 10px 11px;
+  }
+
+  /* Calibration hero */
+  .cal-hero-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+  .gamma-hero-card {
+    padding: 12px 13px;
+  }
+  .gamma-big {
+    font-size: 38px;
+  }
+  .cal-side-stack {
+    gap: 8px;
+  }
+
+  /* Layer 3: Six kill switches — 2-column grid, unmistakable green/amber/red status */
+  .kills-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .kill-card {
+    padding: 10px;
+    gap: 6px;
+  }
+  .kill-card.is-ok {
+    border-color: var(--ok-border);
+    background: linear-gradient(180deg, rgba(34, 197, 94, 0.06), var(--surface-2));
+  }
+  .kill-head {
+    gap: 6px;
+  }
+  .kill-head .dot {
+    width: 9px;
+    height: 9px;
+  }
+  .kill-name {
+    font-size: 13px;
+    font-weight: 600;
+    line-height: 1.3;
+  }
+  .kill-val-row {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+  }
+  .kill-val {
+    font-size: 16px;
+    line-height: 1.25;
+    overflow-wrap: anywhere;
+  }
+  .kill-thresh {
+    font-size: 13px;
+    line-height: 1.3;
+  }
+  .kill-detail {
+    font-size: 13px;
+    line-height: 1.35;
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    overflow-wrap: break-word;
+  }
+
+  /* Layer 4: Bottom Health Bar — 2-column cards, wide metrics span full width, zero overflow */
+  .health-bar {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    padding: 12px;
+    align-items: stretch;
+  }
+  .health-item {
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    padding: 10px 11px;
+    gap: 5px;
+  }
+  .health-item:nth-child(5),
+  .health-item:nth-child(6) {
+    grid-column: 1 / -1;
+  }
+  .health-val {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    column-gap: 6px;
+    row-gap: 2px;
+    font-size: 16px;
+    line-height: 1.3;
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    overflow-wrap: break-word;
+  }
+  .health-val .dot {
+    align-self: center;
+  }
+  .health-val .dim {
+    font-size: 13px;
+    font-weight: 400;
+  }
+
+  /* Notices & retry button */
+  .notice-banner {
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  .retry-btn {
+    min-height: 44px;
+    padding: 10px 18px;
+    font-size: 14px;
   }
 }
 
