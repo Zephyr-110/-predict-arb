@@ -1,0 +1,25 @@
+# Dependencies & caches
+node_modules/
+.npm/
+.pnpm-store/
+
+# Runtime data, databases & logs
+data/
+logs/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.db
+*.jsonl
+
+# Environment secrets
+.env
+.env.local
+.env.*.local
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.log

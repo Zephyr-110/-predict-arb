@@ -1,0 +1,310 @@
+import { STRATEGY_SPEC_V2_1 } from '../config/specV21.ts';
+import { evaluateMomentumFirewallActivation } from '../engine/trigger.ts';
+import {
+  createPriorFusionParams,
+  TwoTierFlatRateEstimator,
+  type FusionParams,
+} from '../math/probability.ts';
+import { clip, logistic, logit, normalCdf, quantile } from '../math/stats.ts';
+import type {
+  DailyParamsRecord,
+  ResolvedCalibrationRow,
+  StrategyStore,
+} from '../storage/store.ts';
+
+export interface GammaFitResult {
+  alphaHat: number;
+  gammaHatUnconstrained: number;
+  gammaFrozen: number;
+  alphaSe: number;
+  gammaSeLaplace: number;
+  gammaSeCluster: number;
+  gammaSe: number;
+  /** Posterior P(gamma > 0.10) under conservative max(Laplace, Cluster) SE */
+  gammaProbGt010: number;
+  trainRounds: number;
+  trainSnapshots: number;
+  converged: boolean;
+}
+
+/**
+ * Fit Bayesian logistic fusion parameters (alpha, gamma) via Newton-Raphson MAP:
+ *   q_UP = logistic(alpha + logit(m_U*) + gamma * (logit(p_cont_UP) - logit(m_U*)))
+ *   Priors: alpha ~ N(0, 0.10^2), gamma ~ N(0.30, 0.50^2) (weakly informative around prior mean 0.30)
+ *   Weight: 1/5 per calibration snapshot (5 snapshots per round => total round weight = 1.0)
+ *
+ * Computes both Laplace inverse-Hessian SE and round-clustered sandwich SE so within-round
+ * correlation across the 5 snapshots never inflates posterior confidence on gamma.
+ */
+export function fitBayesianMarketFusion(
+  rows: readonly ResolvedCalibrationRow[],
+): GammaFitResult {
+  const pCfg = STRATEGY_SPEC_V2_1.probability;
+  const eps = pCfg.logitClampEps;
+  const muA = pCfg.alphaPriorMean;
+  const precA = 1 / (pCfg.alphaPriorStd * pCfg.alphaPriorStd);
+  const muG = pCfg.gammaPriorMean;
+  const precG = 1 / (pCfg.gammaPriorStd * pCfg.gammaPriorStd);
+
+  // Filter to non-flat directional outcomes for binary logistic fusion
+  const directional = rows.filter((r) => r.outcome === 'UP' || r.outcome === 'DOWN');
+  const byRound = new Map<string, ResolvedCalibrationRow[]>();
+  for (const r of directional) {
+    let arr = byRound.get(r.roundId);
+    if (!arr) {
+      arr = [];
+      byRound.set(r.roundId, arr);
+    }
+    arr.push(r);
+  }
+
+  if (byRound.size === 0) {
+    const priorSe = pCfg.gammaPriorStd;
+    const probGt010 = 1 - normalCdf((0.1 - muG) / priorSe);
+    return {
+      alphaHat: muA,
+      gammaHatUnconstrained: muG,
+      gammaFrozen: clip(muG, pCfg.gammaMin, pCfg.gammaMax),
+      alphaSe: pCfg.alphaPriorStd,
+      gammaSeLaplace: priorSe,
+      gammaSeCluster: priorSe,
+      gammaSe: priorSe,
+      gammaProbGt010: probGt010,
+      trainRounds: 0,
+      trainSnapshots: 0,
+      converged: true,
+    };
+  }
+
+  interface Sample {
+    roundId: string;
+    x0: number;
+    d: number;
+    y: number;
+    w: number;
+  }
+
+  const samples: Sample[] = [];
+  for (const [roundId, list] of byRound.entries()) {
+    // 5 snapshots each weight 1/5; if fewer/more captured in a round, normalize round weight <= 1
+    const w = Math.min(STRATEGY_SPEC_V2_1.round.calibrationSnapshotWeight, 1 / list.length);
+    for (const r of list) {
+      const lm = logit(r.mUStar, eps);
+      const lp = logit(r.pContUp, eps);
+      samples.push({
+        roundId,
+        x0: lm,
+        d: lp - lm,
+        y: r.outcome === 'UP' ? 1 : 0,
+        w,
+      });
+    }
+  }
+
+  const logPosterior = (a: number, g: number): number => {
+    let lp = -0.5 * precA * (a - muA) * (a - muA) - 0.5 * precG * (g - muG) * (g - muG);
+    for (let i = 0; i < samples.length; i++) {
+      const s = samples[i]!;
+      const eta = a + s.x0 + g * s.d;
+      // Numerically stable log-likelihood: y*eta - log(1 + exp(eta))
+      const log1pExp = eta > 0 ? eta + Math.log1p(Math.exp(-eta)) : Math.log1p(Math.exp(eta));
+      lp += s.w * (s.y * eta - log1pExp);
+    }
+    return lp;
+  };
+
+  let a = muA;
+  let g = muG;
+  let converged = false;
+  let hAA = precA;
+  let hAG = 0;
+  let hGG = precG;
+
+  for (let iter = 0; iter < 50; iter++) {
+    let gradA = -precA * (a - muA);
+    let gradG = -precG * (g - muG);
+    hAA = precA;
+    hAG = 0;
+    hGG = precG;
+
+    for (let i = 0; i < samples.length; i++) {
+      const s = samples[i]!;
+      const q = logistic(a + s.x0 + g * s.d);
+      const resid = s.y - q;
+      const v = s.w * q * (1 - q);
+      gradA += s.w * resid;
+      gradG += s.w * resid * s.d;
+      hAA += v;
+      hAG += v * s.d;
+      hGG += v * s.d * s.d;
+    }
+
+    const det = hAA * hGG - hAG * hAG;
+    if (det <= 1e-18) break;
+
+    const stepA = (hGG * gradA - hAG * gradG) / det;
+    const stepG = (-hAG * gradA + hAA * gradG) / det;
+
+    // Backtracking line search to guarantee monotone ascent of concave objective
+    const currentObj = logPosterior(a, g);
+    let scale = 1.0;
+    while (scale > 1e-6) {
+      const na = a + scale * stepA;
+      const ng = g + scale * stepG;
+      if (logPosterior(na, ng) >= currentObj - 1e-12) {
+        a = na;
+        g = ng;
+        break;
+      }
+      scale *= 0.5;
+    }
+
+    if (Math.hypot(scale * stepA, scale * stepG) < 1e-10) {
+      converged = true;
+      break;
+    }
+  }
+
+  // Recompute negative Hessian at MAP
+  hAA = precA;
+  hAG = 0;
+  hGG = precG;
+  const roundScores = new Map<string, [number, number]>();
+
+  for (let i = 0; i < samples.length; i++) {
+    const s = samples[i]!;
+    const q = logistic(a + s.x0 + g * s.d);
+    const resid = s.y - q;
+    const v = s.w * q * (1 - q);
+    hAA += v;
+    hAG += v * s.d;
+    hGG += v * s.d * s.d;
+
+    let sc = roundScores.get(s.roundId);
+    if (!sc) {
+      sc = [0, 0];
+      roundScores.set(s.roundId, sc);
+    }
+    sc[0] += s.w * resid;
+    sc[1] += s.w * resid * s.d;
+  }
+
+  const det = Math.max(hAA * hGG - hAG * hAG, 1e-18);
+  const invAA = hGG / det;
+  const invAG = -hAG / det;
+  const invGG = hAA / det;
+
+  const alphaSe = Math.sqrt(Math.max(invAA, 1e-12));
+  const gammaSeLaplace = Math.sqrt(Math.max(invGG, 1e-12));
+
+  // Cluster-robust sandwich covariance: H^{-1} (Sum_r u_r u_r' + PriorPrec) H^{-1}
+  let mAA = precA;
+  let mAG = 0;
+  let mGG = precG;
+  for (const [uA, uG] of roundScores.values()) {
+    mAA += uA * uA;
+    mAG += uA * uG;
+    mGG += uG * uG;
+  }
+  const gammaVarCluster =
+    invAG * invAG * mAA + 2 * invAG * invGG * mAG + invGG * invGG * mGG;
+  const gammaSeCluster = Math.sqrt(Math.max(gammaVarCluster, 1e-12));
+
+  // Conservative SE prevents over-confident posterior from within-round correlation
+  const gammaSe = Math.max(gammaSeLaplace, gammaSeCluster);
+  const gammaProbGt010 = 1 - normalCdf((STRATEGY_SPEC_V2_1.decisionGates.kill.gammaThreshold - g) / gammaSe);
+
+  return {
+    alphaHat: a,
+    gammaHatUnconstrained: g,
+    gammaFrozen: clip(g, pCfg.gammaMin, pCfg.gammaMax),
+    alphaSe,
+    gammaSeLaplace,
+    gammaSeCluster,
+    gammaSe,
+    gammaProbGt010,
+    trainRounds: byRound.size,
+    trainSnapshots: samples.length,
+    converged,
+  };
+}
+
+/**
+ * Daily walk-forward parameter freeze for `targetUtcDay`.
+ * Uses STRICTLY data with `utc_day < targetUtcDay` (zero lookahead).
+ */
+export function runDailyWalkForwardFreeze(
+  store: StrategyStore,
+  targetUtcDay: string,
+  frozenAtMs: number,
+): {
+  record: DailyParamsRecord;
+  fusion: FusionParams;
+  fit: GammaFitResult;
+} {
+  const priorCalRows = store.getResolvedCalibrationRows(targetUtcDay);
+  const fit = fitBayesianMarketFusion(priorCalRows);
+
+  // Two-tier Beta(0.5, 99.5) empirical flat rate update (strictly prior days)
+  const flatEst = new TwoTierFlatRateEstimator(createPriorFusionParams().flatState);
+  const snapWeight = STRATEGY_SPEC_V2_1.round.calibrationSnapshotWeight;
+  for (const row of priorCalRows) {
+    flatEst.update(row.flatTier, row.outcome === 'FLAT', snapWeight);
+  }
+  const flatState = flatEst.cloneState();
+
+  // Sync gate: measure 7 days first, then freeze forever <= 2000ms
+  const existingParams = store.getLatestDailyParams();
+  const observedDays = store.getObservedUtcDays().filter((d) => d < targetUtcDay);
+  let syncGateMs: number = STRATEGY_SPEC_V2_1.trigger.syncGateHardCapMs;
+  let syncGateFrozen = false;
+
+  if (existingParams?.syncGateFrozen) {
+    syncGateMs = existingParams.syncGateMs;
+    syncGateFrozen = true;
+  } else if (observedDays.length >= STRATEGY_SPEC_V2_1.trigger.syncGateMeasureDays) {
+    const lagSamples = store.getSyncLagSamples(targetUtcDay);
+    if (lagSamples.length >= 50) {
+      const p95 = quantile(lagSamples, 0.95);
+      syncGateMs = Math.min(
+        STRATEGY_SPEC_V2_1.trigger.syncGateHardCapMs,
+        Math.max(250, Math.ceil(p95 * 1.25)),
+      );
+      syncGateFrozen = true;
+    }
+  }
+
+  // Momentum firewall activation check on prior primary trades
+  const priorPrimaryTrades = store.getResolvedTrades('PRIMARY_500MS', targetUtcDay);
+  const momentumStats = evaluateMomentumFirewallActivation(priorPrimaryTrades);
+  const momentumFirewallEnabled =
+    Boolean(existingParams?.momentumFirewallEnabled) || momentumStats.shouldEnable;
+
+  const fusion: FusionParams = {
+    alpha: fit.alphaHat,
+    gamma: fit.gammaFrozen,
+    flatState,
+  };
+
+  const record: DailyParamsRecord = {
+    utcDay: targetUtcDay,
+    frozenAtMs,
+    alpha: fusion.alpha,
+    gamma: fusion.gamma,
+    gammaSe: fit.gammaSe,
+    gammaProbGt010: fit.gammaProbGt010,
+    flatNearAlpha: flatState.near.alpha,
+    flatNearBeta: flatState.near.beta,
+    flatFarAlpha: flatState.far.alpha,
+    flatFarBeta: flatState.far.beta,
+    syncGateMs,
+    syncGateFrozen,
+    momentumFirewallEnabled,
+    momentumTaggedN: momentumStats.taggedCount,
+    momentumDiffUsd: momentumStats.diffUsd,
+    trainRounds: fit.trainRounds,
+  };
+
+  store.saveDailyParams(record);
+  return { record, fusion, fit };
+}

@@ -1,0 +1,363 @@
+import { STRATEGY_SPEC_V2_1 } from '../config/specV21.ts';
+import type { BasisBreakerStatus } from '../math/basis.ts';
+import { computeEntryCost0, type DualSideBook, type Side } from '../math/orderbook.ts';
+import type { ProbabilityOutput } from '../math/probability.ts';
+import type { SignalTrack, TradeSignalRecord } from '../storage/store.ts';
+import { toUtcDay } from '../storage/store.ts';
+
+export interface MomentumFirewallStats {
+  taggedCount: number;
+  untaggedCount: number;
+  taggedMeanPnl: number | null;
+  untaggedMeanPnl: number | null;
+  diffUsd: number | null;
+  shouldEnable: boolean;
+}
+
+/**
+ * Check momentum firewall activation rule:
+ *   n_tagged >= 50 AND (mean_untagged - mean_tagged) >= $0.01 (1¢)
+ */
+export function evaluateMomentumFirewallActivation(
+  trades: ReadonlyArray<{ momentumTagged: boolean; pnlPrimary: number; fillFraction: number }>,
+): MomentumFirewallStats {
+  const cfg = STRATEGY_SPEC_V2_1.trigger;
+  const taggedPnls: number[] = [];
+  const untaggedPnls: number[] = [];
+
+  for (const t of trades) {
+    if (t.fillFraction <= 0) continue;
+    if (t.momentumTagged) taggedPnls.push(t.pnlPrimary);
+    else untaggedPnls.push(t.pnlPrimary);
+  }
+
+  const taggedCount = taggedPnls.length;
+  const untaggedCount = untaggedPnls.length;
+  const taggedMeanPnl =
+    taggedCount > 0 ? taggedPnls.reduce((a, b) => a + b, 0) / taggedCount : null;
+  const untaggedMeanPnl =
+    untaggedCount > 0 ? untaggedPnls.reduce((a, b) => a + b, 0) / untaggedCount : null;
+  const diffUsd =
+    taggedMeanPnl !== null && untaggedMeanPnl !== null
+      ? untaggedMeanPnl - taggedMeanPnl
+      : null;
+
+  const shouldEnable =
+    taggedCount >= cfg.momentumFirewallMinSamples &&
+    untaggedCount > 0 &&
+    diffUsd !== null &&
+    diffUsd >= cfg.momentumFirewallMinDiffUsd;
+
+  return {
+    taggedCount,
+    untaggedCount,
+    taggedMeanPnl,
+    untaggedMeanPnl,
+    diffUsd,
+    shouldEnable,
+  };
+}
+
+export interface TriggerEvalInput {
+  roundId: string;
+  marketId: string;
+  nowMs: number;
+  remainingSec: number;
+  book: DualSideBook;
+  prob: ProbabilityOutput;
+  breakers: BasisBreakerStatus;
+  coldStart: boolean;
+  tradingOpen: boolean;
+  feeRate: number;
+  syncLagMs: number;
+  activeSyncGateMs: number;
+  sigmaEff: number;
+  spotRet10s: number | null;
+  spotRet30s: number | null;
+  momentumFirewallEnabled: boolean;
+}
+
+export interface TriggerDecision {
+  inWindow: boolean;
+  candidateSide: Side | null;
+  netEdgeUp: number | null;
+  netEdgeDn: number | null;
+  bestNetEdge: number | null;
+  exclusionReasons: string[];
+  momentumTagged: boolean;
+  emittedSignals: TradeSignalRecord[];
+}
+
+/**
+ * Strategy v2.1 Trigger & Exclusion-Shadow Engine:
+ * - Remaining window: 90s <= tau <= 210s, evaluated every 1s.
+ * - Evaluates UP & DOWN simultaneously, picks max net_edge side.
+ * - First-touch lock per round for primary track (2.0%), and independent first-touch locks
+ *   for shadow 1% / 3% threshold tracks and excluded shadow records.
+ * - Every excluded candidate with net_edge >= 2.0% is unconditionally recorded as a shadow
+ *   trade with full IOC fill + 5s/15s markout ("一切排除必影子记录+markout").
+ * - On primary trigger, also spawns paired latency shadow tracks (0, 200, 800, 1500ms).
+ */
+export class TriggerEngine {
+  private readonly cfg = STRATEGY_SPEC_V2_1.trigger;
+  private readonly execCfg = STRATEGY_SPEC_V2_1.execution;
+
+  private readonly lockedPrimaryRounds = new Set<string>();
+  private readonly lockedShadow1PctRounds = new Set<string>();
+  private readonly lockedShadow3PctRounds = new Set<string>();
+  private readonly lockedExcludedRounds = new Set<string>();
+  private signalSeq = 0;
+
+  public resetRoundLocks(roundId: string): void {
+    this.lockedPrimaryRounds.delete(roundId);
+    this.lockedShadow1PctRounds.delete(roundId);
+    this.lockedShadow3PctRounds.delete(roundId);
+    this.lockedExcludedRounds.delete(roundId);
+  }
+
+  public evaluate(input: TriggerEvalInput): TriggerDecision {
+    const roundCfg = STRATEGY_SPEC_V2_1.round;
+    const inWindow =
+      input.remainingSec >= roundCfg.evalWindowMinRemainingSec &&
+      input.remainingSec <= roundCfg.evalWindowMaxRemainingSec;
+
+    const q = this.cfg.orderSizeShares;
+    const upCostEst = computeEntryCost0(input.book.up.asks, q, input.feeRate);
+    const dnCostEst = computeEntryCost0(input.book.down.asks, q, input.feeRate);
+
+    const netEdgeUp =
+      upCostEst.cost0 !== null ? input.prob.pFinalUp - upCostEst.cost0 : null;
+    const netEdgeDn =
+      dnCostEst.cost0 !== null ? input.prob.pFinalDn - dnCostEst.cost0 : null;
+
+    if (!inWindow || (netEdgeUp === null && netEdgeDn === null)) {
+      return {
+        inWindow,
+        candidateSide: null,
+        netEdgeUp,
+        netEdgeDn,
+        bestNetEdge: null,
+        exclusionReasons: [],
+        momentumTagged: false,
+        emittedSignals: [],
+      };
+    }
+
+    // Pick side with maximum net_edge
+    let candidateSide: Side;
+    let bestNetEdge: number;
+    if (netEdgeUp !== null && (netEdgeDn === null || netEdgeUp >= netEdgeDn)) {
+      candidateSide = 'UP';
+      bestNetEdge = netEdgeUp;
+    } else {
+      candidateSide = 'DOWN';
+      bestNetEdge = netEdgeDn!;
+    }
+
+    const sideBook = candidateSide === 'UP' ? input.book.up : input.book.down;
+    const sideCostEst = candidateSide === 'UP' ? upCostEst : dnCostEst;
+    const pFinal = candidateSide === 'UP' ? input.prob.pFinalUp : input.prob.pFinalDn;
+    const mStar = candidateSide === 'UP' ? input.prob.mUStar : input.prob.mDStar;
+    const deltaLogit =
+      candidateSide === 'UP' ? input.prob.deltaLogitUp : -input.prob.deltaLogitUp;
+
+    // Momentum firewall tagging: adverse 30s spot move opposing trade direction
+    const sideSign = candidateSide === 'UP' ? 1 : -1;
+    const sigma30s = input.sigmaEff * Math.sqrt(this.cfg.momentumLookbackSec / 60);
+    const momentumTagged =
+      input.spotRet30s !== null &&
+      sigma30s > 0 &&
+      sideSign * input.spotRet30s < -this.cfg.momentumAdverseZThreshold * sigma30s;
+
+    // Collect ALL exclusion reasons (never short-circuit)
+    const exclusionReasons: string[] = [];
+    if (input.coldStart) exclusionReasons.push('COLD_START');
+    if (!input.tradingOpen) exclusionReasons.push('TRADING_STATUS_NOT_OPEN');
+    if (input.breakers.basisDeviationTripped) exclusionReasons.push('BASIS_DEVIATION_BREAKER');
+    if (input.breakers.perpSpotTripped) exclusionReasons.push('PERP_SPOT_SPREAD_BREAKER');
+
+    if (
+      sideBook.bestBid === null ||
+      sideBook.bestAsk === null ||
+      sideBook.mid === null ||
+      sideBook.spread === null ||
+      sideCostEst.vwapAsk === null ||
+      sideCostEst.cost0 === null
+    ) {
+      exclusionReasons.push('BOOK_INCOMPLETE');
+    } else {
+      if (Math.abs(deltaLogit) > this.cfg.maxAbsDeltaLogit) {
+        exclusionReasons.push('DELTA_LOGIT_EXCEEDED');
+      }
+      if (sideBook.bestAsk < this.cfg.askMin || sideBook.bestAsk > this.cfg.askMax) {
+        exclusionReasons.push('ASK_OUT_OF_RANGE');
+      }
+      if (sideBook.spread > this.cfg.maxSpread + 1e-12) {
+        exclusionReasons.push('SPREAD_TOO_WIDE');
+      }
+      const requiredDepthUsd = Math.max(
+        this.cfg.depthOrderMultiplier * q * sideBook.bestAsk,
+        this.cfg.depthMinUsd,
+      );
+      if (!sideCostEst.canFillFull || sideBook.topAskDepthUsd < requiredDepthUsd - 1e-9) {
+        exclusionReasons.push('INSUFFICIENT_DEPTH');
+      }
+    }
+
+    const effectiveSyncLimit = Math.min(input.activeSyncGateMs, this.cfg.syncGateHardCapMs);
+    if (input.syncLagMs > effectiveSyncLimit) {
+      exclusionReasons.push('SYNC_GATE_EXCEEDED');
+    }
+
+    const momentumBlocked = momentumTagged && input.momentumFirewallEnabled;
+    if (momentumBlocked) {
+      exclusionReasons.push('MOMENTUM_FIREWALL_BLOCK');
+    }
+
+    const emittedSignals: TradeSignalRecord[] = [];
+    const utcDay = toUtcDay(input.nowMs);
+
+    const makeSignal = (opts: {
+      track: SignalTrack;
+      isPrimary: boolean;
+      excluded: boolean;
+      edgeThreshold: number;
+      latencyMs: number;
+    }): TradeSignalRecord => ({
+      signalId: `${input.roundId}_${opts.track}_${++this.signalSeq}`,
+      roundId: input.roundId,
+      marketId: input.marketId,
+      utcDay,
+      track: opts.track,
+      isPrimary: opts.isPrimary,
+      excluded: opts.excluded,
+      exclusionReasons: [...exclusionReasons],
+      momentumTagged,
+      momentumBlocked,
+      spotRet10s: input.spotRet10s,
+      spotRet30s: input.spotRet30s,
+      edgeThreshold: opts.edgeThreshold,
+      latencyMs: opts.latencyMs,
+      t0Ms: input.nowMs,
+      remainingSec: input.remainingSec,
+      side: candidateSide,
+      qShares: q,
+      t0Bid: sideBook.bestBid ?? 0,
+      t0Ask: sideBook.bestAsk ?? 0,
+      t0Mid: sideBook.mid ?? 0,
+      t0MStar: mStar,
+      t0Spread: sideBook.spread ?? 1,
+      t0DepthUsd: sideBook.topAskDepthUsd,
+      t0VwapAsk: sideCostEst.vwapAsk ?? sideBook.bestAsk ?? 0,
+      t0Cost0: sideCostEst.cost0 ?? 0,
+      pFinal,
+      netEdge: bestNetEdge,
+      deltaLogit,
+      syncLagMs: input.syncLagMs,
+    });
+
+    const canRecordOrder =
+      sideBook.bestAsk !== null && sideCostEst.vwapAsk !== null && sideCostEst.cost0 !== null;
+
+    if (canRecordOrder) {
+      const passesAllGates = exclusionReasons.length === 0;
+
+      // 1) Primary track: net_edge >= 2.0%, Δt = 500ms, first-touch lock per round
+      if (bestNetEdge >= this.cfg.primaryNetEdgeMin) {
+        if (passesAllGates && !this.lockedPrimaryRounds.has(input.roundId)) {
+          this.lockedPrimaryRounds.add(input.roundId);
+          emittedSignals.push(
+            makeSignal({
+              track: 'PRIMARY_500MS',
+              isPrimary: true,
+              excluded: false,
+              edgeThreshold: this.cfg.primaryNetEdgeMin,
+              latencyMs: this.execCfg.primaryLatencyMs,
+            }),
+          );
+          // Paired latency shadow tracks at the exact same t0
+          const latTrackMap: ReadonlyArray<readonly [number, SignalTrack]> = [
+            [0, 'SHADOW_LAT_0MS'],
+            [200, 'SHADOW_LAT_200MS'],
+            [800, 'SHADOW_LAT_800MS'],
+            [1500, 'SHADOW_LAT_1500MS'],
+          ];
+          for (const [latMs, track] of latTrackMap) {
+            emittedSignals.push(
+              makeSignal({
+                track,
+                isPrimary: false,
+                excluded: false,
+                edgeThreshold: this.cfg.primaryNetEdgeMin,
+                latencyMs: latMs,
+              }),
+            );
+          }
+        } else if (
+          !passesAllGates &&
+          !this.lockedPrimaryRounds.has(input.roundId) &&
+          !this.lockedExcludedRounds.has(input.roundId)
+        ) {
+          // Mandatory exclusion shadow record + markout (一切排除必影子记录+markout)
+          this.lockedExcludedRounds.add(input.roundId);
+          emittedSignals.push(
+            makeSignal({
+              track: 'SHADOW_EXCLUDED',
+              isPrimary: false,
+              excluded: true,
+              edgeThreshold: this.cfg.primaryNetEdgeMin,
+              latencyMs: this.execCfg.primaryLatencyMs,
+            }),
+          );
+        }
+      }
+
+      // 2) Shadow threshold 1% track (independent first-touch lock)
+      if (
+        passesAllGates &&
+        bestNetEdge >= this.cfg.shadowNetEdgeThresholds[0] &&
+        !this.lockedShadow1PctRounds.has(input.roundId)
+      ) {
+        this.lockedShadow1PctRounds.add(input.roundId);
+        emittedSignals.push(
+          makeSignal({
+            track: 'SHADOW_EDGE_1PCT',
+            isPrimary: false,
+            excluded: false,
+            edgeThreshold: this.cfg.shadowNetEdgeThresholds[0],
+            latencyMs: this.execCfg.primaryLatencyMs,
+          }),
+        );
+      }
+
+      // 3) Shadow threshold 3% track (independent first-touch lock)
+      if (
+        passesAllGates &&
+        bestNetEdge >= this.cfg.shadowNetEdgeThresholds[1] &&
+        !this.lockedShadow3PctRounds.has(input.roundId)
+      ) {
+        this.lockedShadow3PctRounds.add(input.roundId);
+        emittedSignals.push(
+          makeSignal({
+            track: 'SHADOW_EDGE_3PCT',
+            isPrimary: false,
+            excluded: false,
+            edgeThreshold: this.cfg.shadowNetEdgeThresholds[1],
+            latencyMs: this.execCfg.primaryLatencyMs,
+          }),
+        );
+      }
+    }
+
+    return {
+      inWindow,
+      candidateSide,
+      netEdgeUp,
+      netEdgeDn,
+      bestNetEdge,
+      exclusionReasons,
+      momentumTagged,
+      emittedSignals,
+    };
+  }
+}
