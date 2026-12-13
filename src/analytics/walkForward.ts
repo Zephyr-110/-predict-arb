@@ -28,10 +28,21 @@ export interface GammaFitResult {
 }
 
 /**
+ * P2-2: Unified per-snapshot weight shared by BOTH Bayesian (alpha, gamma) fusion
+ * AND two-tier Beta(0.5, 99.5) flat-rate updates.
+ * Each of the 5 standard snapshots gets weight 1/5 (=0.2); incomplete rounds never
+ * overweight individual snapshots (>0.2) and over-captured rounds never exceed round weight 1.0.
+ */
+export function computeRoundSnapshotWeight(roundSnapshotCount: number): number {
+  const n = Math.max(1, roundSnapshotCount);
+  return Math.min(STRATEGY_SPEC_V2_1.round.calibrationSnapshotWeight, 1 / n);
+}
+
+/**
  * Fit Bayesian logistic fusion parameters (alpha, gamma) via Newton-Raphson MAP:
  *   q_UP = logistic(alpha + logit(m_U*) + gamma * (logit(p_cont_UP) - logit(m_U*)))
  *   Priors: alpha ~ N(0, 0.10^2), gamma ~ N(0.30, 0.50^2) (weakly informative around prior mean 0.30)
- *   Weight: 1/5 per calibration snapshot (5 snapshots per round => total round weight = 1.0)
+ *   Weight: computeRoundSnapshotWeight(roundSnapshots) (1/5 for standard 5-snapshot rounds)
  *
  * Computes both Laplace inverse-Hessian SE and round-clustered sandwich SE so within-round
  * correlation across the 5 snapshots never inflates posterior confidence on gamma.
@@ -46,7 +57,6 @@ export function fitBayesianMarketFusion(
   const muG = pCfg.gammaPriorMean;
   const precG = 1 / (pCfg.gammaPriorStd * pCfg.gammaPriorStd);
 
-  // Filter to non-flat directional outcomes for binary logistic fusion
   const directional = rows.filter((r) => r.outcome === 'UP' || r.outcome === 'DOWN');
   const byRound = new Map<string, ResolvedCalibrationRow[]>();
   for (const r of directional) {
@@ -86,8 +96,7 @@ export function fitBayesianMarketFusion(
 
   const samples: Sample[] = [];
   for (const [roundId, list] of byRound.entries()) {
-    // 5 snapshots each weight 1/5; if fewer/more captured in a round, normalize round weight <= 1
-    const w = Math.min(STRATEGY_SPEC_V2_1.round.calibrationSnapshotWeight, 1 / list.length);
+    const w = computeRoundSnapshotWeight(list.length);
     for (const r of list) {
       const lm = logit(r.mUStar, eps);
       const lp = logit(r.pContUp, eps);
@@ -106,7 +115,6 @@ export function fitBayesianMarketFusion(
     for (let i = 0; i < samples.length; i++) {
       const s = samples[i]!;
       const eta = a + s.x0 + g * s.d;
-      // Numerically stable log-likelihood: y*eta - log(1 + exp(eta))
       const log1pExp = eta > 0 ? eta + Math.log1p(Math.exp(-eta)) : Math.log1p(Math.exp(eta));
       lp += s.w * (s.y * eta - log1pExp);
     }
@@ -145,7 +153,6 @@ export function fitBayesianMarketFusion(
     const stepA = (hGG * gradA - hAG * gradG) / det;
     const stepG = (-hAG * gradA + hAA * gradG) / det;
 
-    // Backtracking line search to guarantee monotone ascent of concave objective
     const currentObj = logPosterior(a, g);
     let scale = 1.0;
     while (scale > 1e-6) {
@@ -165,7 +172,6 @@ export function fitBayesianMarketFusion(
     }
   }
 
-  // Recompute negative Hessian at MAP
   hAA = precA;
   hAG = 0;
   hGG = precG;
@@ -197,7 +203,6 @@ export function fitBayesianMarketFusion(
   const alphaSe = Math.sqrt(Math.max(invAA, 1e-12));
   const gammaSeLaplace = Math.sqrt(Math.max(invGG, 1e-12));
 
-  // Cluster-robust sandwich covariance: H^{-1} (Sum_r u_r u_r' + PriorPrec) H^{-1}
   let mAA = precA;
   let mAG = 0;
   let mGG = precG;
@@ -210,9 +215,9 @@ export function fitBayesianMarketFusion(
     invAG * invAG * mAA + 2 * invAG * invGG * mAG + invGG * invGG * mGG;
   const gammaSeCluster = Math.sqrt(Math.max(gammaVarCluster, 1e-12));
 
-  // Conservative SE prevents over-confident posterior from within-round correlation
   const gammaSe = Math.max(gammaSeLaplace, gammaSeCluster);
-  const gammaProbGt010 = 1 - normalCdf((STRATEGY_SPEC_V2_1.decisionGates.kill.gammaThreshold - g) / gammaSe);
+  const gammaProbGt010 =
+    1 - normalCdf((STRATEGY_SPEC_V2_1.decisionGates.kill.gammaThreshold - g) / gammaSe);
 
   return {
     alphaHat: a,
@@ -231,7 +236,7 @@ export function fitBayesianMarketFusion(
 
 /**
  * Daily walk-forward parameter freeze for `targetUtcDay`.
- * Uses STRICTLY data with `utc_day < targetUtcDay` (zero lookahead).
+ * Uses STRICTLY data and prior daily params with `utc_day < targetUtcDay` (zero lookahead).
  */
 export function runDailyWalkForwardFreeze(
   store: StrategyStore,
@@ -245,22 +250,33 @@ export function runDailyWalkForwardFreeze(
   const priorCalRows = store.getResolvedCalibrationRows(targetUtcDay);
   const fit = fitBayesianMarketFusion(priorCalRows);
 
-  // Two-tier Beta(0.5, 99.5) empirical flat rate update (strictly prior days)
+  // Two-tier Beta(0.5, 99.5) empirical flat rate update with UNIFIED round snapshot weighting
   const flatEst = new TwoTierFlatRateEstimator(createPriorFusionParams().flatState);
-  const snapWeight = STRATEGY_SPEC_V2_1.round.calibrationSnapshotWeight;
+  const calByRound = new Map<string, ResolvedCalibrationRow[]>();
   for (const row of priorCalRows) {
-    flatEst.update(row.flatTier, row.outcome === 'FLAT', snapWeight);
+    let arr = calByRound.get(row.roundId);
+    if (!arr) {
+      arr = [];
+      calByRound.set(row.roundId, arr);
+    }
+    arr.push(row);
+  }
+  for (const list of calByRound.values()) {
+    const w = computeRoundSnapshotWeight(list.length);
+    for (const row of list) {
+      flatEst.update(row.flatTier, row.outcome === 'FLAT', w);
+    }
   }
   const flatState = flatEst.cloneState();
 
-  // Sync gate: measure 7 days first, then freeze forever <= 2000ms
-  const existingParams = store.getLatestDailyParams();
+  // P2-2: Strictly query prior daily_params (`utc_day < targetUtcDay`)
+  const priorParams = store.getLatestDailyParams(targetUtcDay);
   const observedDays = store.getObservedUtcDays().filter((d) => d < targetUtcDay);
   let syncGateMs: number = STRATEGY_SPEC_V2_1.trigger.syncGateHardCapMs;
   let syncGateFrozen = false;
 
-  if (existingParams?.syncGateFrozen) {
-    syncGateMs = existingParams.syncGateMs;
+  if (priorParams?.syncGateFrozen) {
+    syncGateMs = priorParams.syncGateMs;
     syncGateFrozen = true;
   } else if (observedDays.length >= STRATEGY_SPEC_V2_1.trigger.syncGateMeasureDays) {
     const lagSamples = store.getSyncLagSamples(targetUtcDay);
@@ -274,11 +290,10 @@ export function runDailyWalkForwardFreeze(
     }
   }
 
-  // Momentum firewall activation check on prior primary trades
   const priorPrimaryTrades = store.getResolvedTrades('PRIMARY_500MS', targetUtcDay);
   const momentumStats = evaluateMomentumFirewallActivation(priorPrimaryTrades);
   const momentumFirewallEnabled =
-    Boolean(existingParams?.momentumFirewallEnabled) || momentumStats.shouldEnable;
+    Boolean(priorParams?.momentumFirewallEnabled) || momentumStats.shouldEnable;
 
   const fusion: FusionParams = {
     alpha: fit.alphaHat,

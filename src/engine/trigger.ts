@@ -5,6 +5,8 @@ import type { ProbabilityOutput } from '../math/probability.ts';
 import type { SignalTrack, TradeSignalRecord } from '../storage/store.ts';
 import { toUtcDay } from '../storage/store.ts';
 
+export type OracleMode = 'LIVE_STREAM' | 'BOUNDARY';
+
 export interface MomentumFirewallStats {
   taggedCount: number;
   untaggedCount: number;
@@ -19,14 +21,18 @@ export interface MomentumFirewallStats {
  *   n_tagged >= 50 AND (mean_untagged - mean_tagged) >= $0.01 (1¢)
  */
 export function evaluateMomentumFirewallActivation(
-  trades: ReadonlyArray<{ momentumTagged: boolean; pnlPrimary: number; fillFraction: number }>,
+  trades: ReadonlyArray<{
+    momentumTagged: boolean;
+    pnlPrimary: number | null;
+    fillFraction: number | null;
+  }>,
 ): MomentumFirewallStats {
   const cfg = STRATEGY_SPEC_V2_1.trigger;
   const taggedPnls: number[] = [];
   const untaggedPnls: number[] = [];
 
   for (const t of trades) {
-    if (t.fillFraction <= 0) continue;
+    if (t.fillFraction === null || t.fillFraction <= 0 || t.pnlPrimary === null) continue;
     if (t.momentumTagged) taggedPnls.push(t.pnlPrimary);
     else untaggedPnls.push(t.pnlPrimary);
   }
@@ -66,9 +72,11 @@ export interface TriggerEvalInput {
   book: DualSideBook;
   prob: ProbabilityOutput;
   breakers: BasisBreakerStatus;
+  oracleMode?: OracleMode;
   coldStart: boolean;
   tradingOpen: boolean;
   feeRate: number;
+  bumpDelayMs?: number | null;
   syncLagMs: number;
   activeSyncGateMs: number;
   sigmaEff: number;
@@ -84,19 +92,18 @@ export interface TriggerDecision {
   netEdgeDn: number | null;
   bestNetEdge: number | null;
   exclusionReasons: string[];
+  boundaryBasisWarn: boolean;
   momentumTagged: boolean;
   emittedSignals: TradeSignalRecord[];
 }
 
 /**
- * Strategy v2.1 Trigger & Exclusion-Shadow Engine:
+ * Strategy v2.2-prelaunch Trigger & Exclusion-Shadow Engine:
  * - Remaining window: 90s <= tau <= 210s, evaluated every 1s.
  * - Evaluates UP & DOWN simultaneously, picks max net_edge side.
- * - First-touch lock per round for primary track (2.0%), and independent first-touch locks
- *   for shadow 1% / 3% threshold tracks and excluded shadow records.
- * - Every excluded candidate with net_edge >= 2.0% is unconditionally recorded as a shadow
- *   trade with full IOC fill + 5s/15s markout ("一切排除必影子记录+markout").
- * - On primary trigger, also spawns paired latency shadow tracks (0, 200, 800, 1500ms).
+ * - First-touch lock per round for primary track (2.0%) and independent locks for 1%/3% shadows.
+ * - SHADOW_EXCLUDED is deduplicated per (roundId, sorted reason signature), NOT single-locked per round.
+ * - BOUNDARY oracle mode: basisDeviationTripped is logged/shadow-tagged ONLY (never locks orders).
  */
 export class TriggerEngine {
   private readonly cfg = STRATEGY_SPEC_V2_1.trigger;
@@ -105,18 +112,24 @@ export class TriggerEngine {
   private readonly lockedPrimaryRounds = new Set<string>();
   private readonly lockedShadow1PctRounds = new Set<string>();
   private readonly lockedShadow3PctRounds = new Set<string>();
-  private readonly lockedExcludedRounds = new Set<string>();
+  private readonly lockedExcludedReasonKeys = new Set<string>();
   private signalSeq = 0;
 
   public resetRoundLocks(roundId: string): void {
     this.lockedPrimaryRounds.delete(roundId);
     this.lockedShadow1PctRounds.delete(roundId);
     this.lockedShadow3PctRounds.delete(roundId);
-    this.lockedExcludedRounds.delete(roundId);
+    const prefix = `${roundId}:`;
+    for (const key of this.lockedExcludedReasonKeys) {
+      if (key.startsWith(prefix)) {
+        this.lockedExcludedReasonKeys.delete(key);
+      }
+    }
   }
 
   public evaluate(input: TriggerEvalInput): TriggerDecision {
     const roundCfg = STRATEGY_SPEC_V2_1.round;
+    const oracleMode: OracleMode = input.oracleMode ?? 'LIVE_STREAM';
     const inWindow =
       input.remainingSec >= roundCfg.evalWindowMinRemainingSec &&
       input.remainingSec <= roundCfg.evalWindowMaxRemainingSec;
@@ -138,6 +151,7 @@ export class TriggerEngine {
         netEdgeDn,
         bestNetEdge: null,
         exclusionReasons: [],
+        boundaryBasisWarn: false,
         momentumTagged: false,
         emittedSignals: [],
       };
@@ -171,9 +185,15 @@ export class TriggerEngine {
 
     // Collect ALL exclusion reasons (never short-circuit)
     const exclusionReasons: string[] = [];
+    const boundaryBasisWarn =
+      oracleMode === 'BOUNDARY' && input.breakers.basisDeviationTripped;
+
     if (input.coldStart) exclusionReasons.push('COLD_START');
     if (!input.tradingOpen) exclusionReasons.push('TRADING_STATUS_NOT_OPEN');
-    if (input.breakers.basisDeviationTripped) exclusionReasons.push('BASIS_DEVIATION_BREAKER');
+    // P0-1 revision: BOUNDARY mode logs/tags basis deviation ONLY, never locks orders
+    if (oracleMode === 'LIVE_STREAM' && input.breakers.basisDeviationTripped) {
+      exclusionReasons.push('BASIS_DEVIATION_BREAKER');
+    }
     if (input.breakers.perpSpotTripped) exclusionReasons.push('PERP_SPOT_SPREAD_BREAKER');
 
     if (
@@ -216,6 +236,7 @@ export class TriggerEngine {
 
     const emittedSignals: TradeSignalRecord[] = [];
     const utcDay = toUtcDay(input.nowMs);
+    const bumpDelayMs = input.bumpDelayMs ?? 0;
 
     const makeSignal = (opts: {
       track: SignalTrack;
@@ -232,12 +253,14 @@ export class TriggerEngine {
       isPrimary: opts.isPrimary,
       excluded: opts.excluded,
       exclusionReasons: [...exclusionReasons],
+      boundaryBasisWarn,
       momentumTagged,
       momentumBlocked,
       spotRet10s: input.spotRet10s,
       spotRet30s: input.spotRet30s,
       edgeThreshold: opts.edgeThreshold,
       latencyMs: opts.latencyMs,
+      bumpDelayMs,
       t0Ms: input.nowMs,
       remainingSec: input.remainingSec,
       side: candidateSide,
@@ -293,22 +316,21 @@ export class TriggerEngine {
               }),
             );
           }
-        } else if (
-          !passesAllGates &&
-          !this.lockedPrimaryRounds.has(input.roundId) &&
-          !this.lockedExcludedRounds.has(input.roundId)
-        ) {
-          // Mandatory exclusion shadow record + markout (一切排除必影子记录+markout)
-          this.lockedExcludedRounds.add(input.roundId);
-          emittedSignals.push(
-            makeSignal({
-              track: 'SHADOW_EXCLUDED',
-              isPrimary: false,
-              excluded: true,
-              edgeThreshold: this.cfg.primaryNetEdgeMin,
-              latencyMs: this.execCfg.primaryLatencyMs,
-            }),
-          );
+        } else if (!passesAllGates && !this.lockedPrimaryRounds.has(input.roundId)) {
+          // P2-2: Deduplicate SHADOW_EXCLUDED by sorted exclusion reason signature (not whole-round single lock)
+          const reasonKey = `${input.roundId}:${[...exclusionReasons].sort().join('|')}`;
+          if (!this.lockedExcludedReasonKeys.has(reasonKey)) {
+            this.lockedExcludedReasonKeys.add(reasonKey);
+            emittedSignals.push(
+              makeSignal({
+                track: 'SHADOW_EXCLUDED',
+                isPrimary: false,
+                excluded: true,
+                edgeThreshold: this.cfg.primaryNetEdgeMin,
+                latencyMs: this.execCfg.primaryLatencyMs,
+              }),
+            );
+          }
         }
       }
 
@@ -356,6 +378,7 @@ export class TriggerEngine {
       netEdgeDn,
       bestNetEdge,
       exclusionReasons,
+      boundaryBasisWarn,
       momentumTagged,
       emittedSignals,
     };

@@ -54,7 +54,7 @@ describe('Math & Probability Model v2.1', () => {
     assert.ok(Math.abs(est.getRateForTier('FAR') - 0.005) < 1e-12);
   });
 
-  it('Market fusion formula matches exact v2.1 equation and reduces to market baseline when gamma=0', () => {
+  it('Market fusion formula matches exact equation and aligns with flatPayoutPrimary=0.5 default (v2.2-prelaunch)', () => {
     const fusion = createPriorFusionParams();
     fusion.alpha = 0;
     fusion.gamma = 0;
@@ -70,10 +70,23 @@ describe('Math & Probability Model v2.1', () => {
     });
     assert.ok(Math.abs(out.mUStar - 0.57) < 1e-12);
     assert.ok(Math.abs(out.qUp - 0.57) < 1e-9);
-    // Locked v2.1 flatPayout=0 => p_final = (1 - 0.005) * q_UP
-    assert.ok(Math.abs(out.pFinalUp - 0.995 * 0.57) < 1e-9);
-    // Shadow 50-50 flat payout => (1 - 0.005) * q_UP + 0.5 * 0.005
+    // v2.2-prelaunch default flatPayoutPrimary=0.5 => (1 - 0.005) * q_UP + 0.5 * 0.005
+    assert.ok(Math.abs(out.pFinalUp - (0.995 * 0.57 + 0.0025)) < 1e-9);
     assert.ok(Math.abs(out.pFinalUpFlat05 - (0.995 * 0.57 + 0.0025)) < 1e-9);
+
+    // Explicit legacy flatPayoutPrimary=0 => (1 - 0.005) * q_UP
+    const outFlat0 = computeFullProbabilities({
+      st: 100_120,
+      s0: 100_000,
+      sigmaEff: 0.001,
+      sSigma: 0.15,
+      remainingSec: 120,
+      mU: 0.58,
+      mD: 0.44,
+      fusion,
+      flatPayoutPrimary: 0,
+    });
+    assert.ok(Math.abs(outFlat0.pFinalUp - 0.995 * 0.57) < 1e-9);
 
     // Non-zero alpha & gamma exact check
     fusion.alpha = 0.05;

@@ -21,6 +21,26 @@ export interface RawOrderbookSnapshot {
   };
 }
 
+export interface OrderbookNormalizeOptions {
+  /**
+   * Whether to deduct `settlementsPending` from raw `asks`/`bids`.
+   * Default `false` until mainnet preflight confirms whether asks/bids already pre-deduct pending fills.
+   */
+  deductPendingSettlements?: boolean;
+}
+
+export interface PendingSettlementComparison {
+  deducted: boolean;
+  pendingAskLevels: number;
+  pendingBidLevels: number;
+  pendingAtBestAskAmount: number;
+  pendingAtBestBidAmount: number;
+  rawBestAskShares: number;
+  afterDeductBestAskShares: number;
+  rawBestBidShares: number;
+  afterDeductBestBidShares: number;
+}
+
 export interface SideBookMetrics {
   side: Side;
   bestBid: number | null;
@@ -44,6 +64,7 @@ export interface DualSideBook {
   down: SideBookMetrics;
   mUStar: number | null;
   mDStar: number | null;
+  pendingComparison: PendingSettlementComparison | null;
 }
 
 export interface EntryCostEstimate {
@@ -93,6 +114,34 @@ function cleanLevels(levels: readonly OrderLevel[], ascending: boolean): OrderLe
   return valid;
 }
 
+/**
+ * Deduct matched-but-unsettled `settlementsPending` quantities at matching price levels.
+ */
+export function deductPendingLevels(
+  levels: readonly OrderLevel[],
+  pending: readonly OrderLevel[],
+  ascending: boolean,
+): OrderLevel[] {
+  if (pending.length === 0) return [...levels];
+  const pendingMap = new Map<number, number>();
+  for (const [p, amt] of pending) {
+    if (!Number.isFinite(p) || !Number.isFinite(amt) || amt <= 0) continue;
+    const rp = roundPrice(p);
+    pendingMap.set(rp, (pendingMap.get(rp) ?? 0) + amt);
+  }
+  const out: OrderLevel[] = [];
+  for (const [p, shares] of levels) {
+    const rp = roundPrice(p);
+    const sub = pendingMap.get(rp) ?? 0;
+    const rem = shares - sub;
+    if (rem > 1e-9) {
+      out.push([rp, rem]);
+    }
+  }
+  out.sort((a, b) => (ascending ? a[0] - b[0] : b[0] - a[0]));
+  return out;
+}
+
 function buildSideMetrics(
   side: Side,
   asks: readonly OrderLevel[],
@@ -131,13 +180,67 @@ function buildSideMetrics(
 
 /**
  * Derive both UP (Yes) and DOWN (No) orderbooks from Predict.fun's Yes-axis L2 book.
- * In a binary CTF CLOB:
- *   - Buying DOWN at price p_D is economically matching a YES bid at (1 - p_D)
- *   - Selling DOWN at price p_D is economically matching a YES ask at (1 - p_D)
+ * Supports `deductPendingSettlements` switch and emits comparison metrics whenever
+ * `settlementsPending` is non-empty.
  */
-export function normalizeYesOrderbook(raw: RawOrderbookSnapshot): DualSideBook {
-  const upAsks = cleanLevels(raw.asks, true);
-  const upBids = cleanLevels(raw.bids, false);
+export function normalizeYesOrderbook(
+  raw: RawOrderbookSnapshot,
+  options?: OrderbookNormalizeOptions,
+): DualSideBook {
+  const deduct = options?.deductPendingSettlements ?? false;
+  const rawUpAsks = cleanLevels(raw.asks, true);
+  const rawUpBids = cleanLevels(raw.bids, false);
+
+  const pendingAsks = raw.settlementsPending?.asks ?? [];
+  const pendingBids = raw.settlementsPending?.bids ?? [];
+  const hasPending = pendingAsks.length > 0 || pendingBids.length > 0;
+
+  let pendingComparison: PendingSettlementComparison | null = null;
+  let upAsks = rawUpAsks;
+  let upBids = rawUpBids;
+
+  if (hasPending) {
+    const deductedAsks = deductPendingLevels(rawUpAsks, pendingAsks, true);
+    const deductedBids = deductPendingLevels(rawUpBids, pendingBids, false);
+
+    const bestAskP = rawUpAsks[0]?.[0] ?? null;
+    const bestBidP = rawUpBids[0]?.[0] ?? null;
+    const pendingAtBestAsk =
+      bestAskP !== null
+        ? pendingAsks
+            .filter(([p]) => roundPrice(p) === bestAskP)
+            .reduce((acc, [, a]) => acc + a, 0)
+        : 0;
+    const pendingAtBestBid =
+      bestBidP !== null
+        ? pendingBids
+            .filter(([p]) => roundPrice(p) === bestBidP)
+            .reduce((acc, [, a]) => acc + a, 0)
+        : 0;
+
+    pendingComparison = {
+      deducted: deduct,
+      pendingAskLevels: pendingAsks.length,
+      pendingBidLevels: pendingBids.length,
+      pendingAtBestAskAmount: pendingAtBestAsk,
+      pendingAtBestBidAmount: pendingAtBestBid,
+      rawBestAskShares: rawUpAsks[0]?.[1] ?? 0,
+      afterDeductBestAskShares:
+        bestAskP !== null
+          ? (deductedAsks.find(([p]) => p === bestAskP)?.[1] ?? 0)
+          : 0,
+      rawBestBidShares: rawUpBids[0]?.[1] ?? 0,
+      afterDeductBestBidShares:
+        bestBidP !== null
+          ? (deductedBids.find(([p]) => p === bestBidP)?.[1] ?? 0)
+          : 0,
+    };
+
+    if (deduct) {
+      upAsks = deductedAsks;
+      upBids = deductedBids;
+    }
+  }
 
   const downAsks = cleanLevels(
     upBids.map(([p, q]) => [roundPrice(1 - p), q] as const),
@@ -168,6 +271,7 @@ export function normalizeYesOrderbook(raw: RawOrderbookSnapshot): DualSideBook {
     down,
     mUStar,
     mDStar,
+    pendingComparison,
   };
 }
 
@@ -184,7 +288,11 @@ export function normalizeSeparateOrderbooks(params: {
   downAsks: readonly OrderLevel[];
   downBids: readonly OrderLevel[];
 }): DualSideBook {
-  const up = buildSideMetrics('UP', cleanLevels(params.upAsks, true), cleanLevels(params.upBids, false));
+  const up = buildSideMetrics(
+    'UP',
+    cleanLevels(params.upAsks, true),
+    cleanLevels(params.upBids, false),
+  );
   const down = buildSideMetrics(
     'DOWN',
     cleanLevels(params.downAsks, true),
@@ -206,6 +314,7 @@ export function normalizeSeparateOrderbooks(params: {
     down,
     mUStar,
     mDStar,
+    pendingComparison: null,
   };
 }
 
@@ -335,25 +444,25 @@ export function simulateIocFill(
 
 /**
  * Settlement payout Y and per-share PnL = fill_fraction * (Y - cost_fill).
- * Per locked Strategy v2.1: flatPayout = 0 (平盘 Y=0).
- * Shadow column can also evaluate flatPayout = 0.5 (live 50-50 rule).
+ * v2.2-prelaunch defaults to flatPayout = 0.5 (live 50-50 rule).
  */
 export function computeSettlementPayout(
   outcome: RoundOutcome,
   side: Side,
-  flatPayout = STRATEGY_SPEC_V2_1.execution.flatPayoutLockedV21,
+  flatPayout = STRATEGY_SPEC_V2_1.execution.flatPayoutPrimaryDefault,
 ): number {
   if (outcome === 'FLAT') return flatPayout;
   return outcome === side ? 1 : 0;
 }
 
 export function computeTradePnl(
-  fillFraction: number,
+  fillFraction: number | null,
   costFill: number | null,
   outcome: RoundOutcome,
   side: Side,
-  flatPayout = STRATEGY_SPEC_V2_1.execution.flatPayoutLockedV21,
-): number {
+  flatPayout = STRATEGY_SPEC_V2_1.execution.flatPayoutPrimaryDefault,
+): number | null {
+  if (fillFraction === null) return null;
   if (fillFraction <= 0 || costFill === null) return 0;
   const y = computeSettlementPayout(outcome, side, flatPayout);
   return fillFraction * (y - costFill);

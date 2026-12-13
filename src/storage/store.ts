@@ -1,9 +1,16 @@
-import { appendFileSync, mkdirSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
+import { appendFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { computeSpecHash, STRATEGY_SPEC_V2_1 } from '../config/specV21.ts';
-import { computeSettlementPayout, computeTradePnl, type RoundOutcome, type Side } from '../math/orderbook.ts';
+import {
+  computeSettlementPayout,
+  computeTradePnl,
+  type RoundOutcome,
+  type Side,
+} from '../math/orderbook.ts';
 import type { FlatTier, FusionParams } from '../math/probability.ts';
+import { quantile } from '../math/stats.ts';
 
 export type SignalTrack =
   | 'PRIMARY_500MS'
@@ -24,6 +31,7 @@ export interface RoundRecord {
   s0: number;
   feeRateBps: number;
   delayMs: number | null;
+  isRemovalLocked?: boolean | null;
   priceFeedProvider: string;
   utcDay: string;
 }
@@ -96,12 +104,14 @@ export interface TradeSignalRecord {
   isPrimary: boolean;
   excluded: boolean;
   exclusionReasons: string[];
+  boundaryBasisWarn?: boolean;
   momentumTagged: boolean;
   momentumBlocked: boolean;
   spotRet10s: number | null;
   spotRet30s: number | null;
   edgeThreshold: number;
   latencyMs: number;
+  bumpDelayMs?: number;
   t0Ms: number;
   remainingSec: number;
   side: Side;
@@ -123,19 +133,27 @@ export interface TradeSignalRecord {
 export interface FillUpdate {
   signalId: string;
   fillAtMs: number;
-  fillFraction: number;
-  filledShares: number;
+  fillFraction: number | null;
+  filledShares: number | null;
   vwapFill: number | null;
   costFill: number | null;
   costFillByLevel: number | null;
+  fillSkipReason?: string | null;
+}
+
+export interface BumpMarkoutUpdate {
+  signalId: string;
+  bumpMid: number | null;
+  bumpAsk: number | null;
+  markoutBump: number | null;
 }
 
 export interface MarkoutUpdate {
   signalId: string;
   horizonSec: 5 | 15;
-  markoutMid: number;
-  markoutGross: number;
-  markoutNet: number;
+  markoutMid: number | null;
+  markoutGross: number | null;
+  markoutNet: number | null;
 }
 
 export interface DailyParamsRecord {
@@ -180,21 +198,48 @@ export interface ResolvedTradeRow {
   isPrimary: boolean;
   excluded: boolean;
   exclusionReasons: string[];
+  boundaryBasisWarn: boolean;
   momentumTagged: boolean;
   momentumBlocked: boolean;
   side: Side;
   latencyMs: number;
+  bumpDelayMs: number;
   t0Ms: number;
-  fillFraction: number;
+  fillFraction: number | null;
+  fillSkipReason: string | null;
   costFill: number | null;
+  bumpMid: number | null;
+  bumpAsk: number | null;
+  markoutBump: number | null;
   markout5sGross: number | null;
   markout5sNet: number | null;
   markout15sGross: number | null;
   markout15sNet: number | null;
   outcome: RoundOutcome;
-  pnlFlat0: number;
-  pnlFlat05: number;
-  pnlPrimary: number;
+  pnlFlat0: number | null;
+  pnlFlat05: number | null;
+  pnlPrimary: number | null;
+}
+
+export interface SyncTelemetrySample {
+  tsMs: number;
+  utcDay: string;
+  roundId: string | null;
+  binanceTickAgeMs: number;
+  predictBookAgeMs: number;
+  predictTransitLagMs?: number | null;
+  predictClockCalibrated?: boolean;
+  crossFeedSkewMs: number;
+  syncLagMs: number;
+}
+
+interface MinuteSyncBucket {
+  minuteTsMs: number;
+  utcDay: string;
+  syncLags: number[];
+  binanceAges: number[];
+  predictTransits: number[];
+  crossSkews: number[];
 }
 
 export function toUtcDay(tsMs: number): string {
@@ -202,12 +247,33 @@ export function toUtcDay(tsMs: number): string {
 }
 
 /**
- * Persistent SQLite (node:sqlite) + optional append-only JSONL audit store.
+ * Persistent SQLite (node:sqlite) + async buffered JSONL audit store.
+ *
+ * Optimizations & migration guarantees:
+ * - Caches all hot prepared statements on initialization.
+ * - Aggregates sync telemetry in memory per minute and batch-writes 1 row/minute to `sync_telemetry_1m`.
+ * - Async non-blocking JSONL append queue with flush support.
+ * - Idempotent `ALTER TABLE ADD COLUMN` migrations for existing v2.1 SQLite files.
  */
 export class StrategyStore {
   public readonly db: DatabaseSync;
+  public readonly flatPayoutPrimary: number;
   private readonly jsonlDir: string | null;
-  private readonly flatPayoutPrimary: number;
+  private readonly jsonlChains = new Map<string, Promise<void>>();
+  private pendingSyncBucket: MinuteSyncBucket | null = null;
+
+  // Cached prepared statements (P2-1)
+  private stmtRecordRun!: StatementSync;
+  private stmtUpsertRound!: StatementSync;
+  private stmtUpdateRoundS0!: StatementSync;
+  private stmtInsertCal!: StatementSync;
+  private stmtInsertSig!: StatementSync;
+  private stmtUpdateFill!: StatementSync;
+  private stmtUpdateBump!: StatementSync;
+  private stmtUpdateMarkout5!: StatementSync;
+  private stmtUpdateMarkout15!: StatementSync;
+  private stmtUpsertSync1m!: StatementSync;
+  private stmtSaveDailyParams!: StatementSync;
 
   constructor(
     dbPath: string,
@@ -221,11 +287,13 @@ export class StrategyStore {
       mkdirSync(this.jsonlDir, { recursive: true });
     }
     this.flatPayoutPrimary =
-      options?.flatPayoutPrimary ?? STRATEGY_SPEC_V2_1.execution.flatPayoutLockedV21;
+      options?.flatPayoutPrimary ?? STRATEGY_SPEC_V2_1.execution.flatPayoutPrimaryDefault;
 
     this.db = new DatabaseSync(dbPath);
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
     this.initSchema();
+    this.migrateSchema();
+    this.prepareStatements();
   }
 
   private initSchema(): void {
@@ -251,6 +319,7 @@ export class StrategyStore {
         outcome TEXT,
         fee_rate_bps REAL NOT NULL,
         delay_ms REAL,
+        is_removal_locked INTEGER,
         price_feed_provider TEXT NOT NULL,
         resolved_at_ms INTEGER,
         utc_day TEXT NOT NULL
@@ -331,12 +400,14 @@ export class StrategyStore {
         is_primary INTEGER NOT NULL,
         excluded INTEGER NOT NULL,
         exclusion_reasons_json TEXT NOT NULL,
+        boundary_basis_warn INTEGER NOT NULL DEFAULT 0,
         momentum_tagged INTEGER NOT NULL,
         momentum_blocked INTEGER NOT NULL,
         spot_ret_10s REAL,
         spot_ret_30s REAL,
         edge_threshold REAL NOT NULL,
         latency_ms INTEGER NOT NULL,
+        bump_delay_ms REAL NOT NULL DEFAULT 0,
         t0_ms INTEGER NOT NULL,
         remaining_sec REAL NOT NULL,
         side TEXT NOT NULL,
@@ -356,9 +427,13 @@ export class StrategyStore {
         fill_at_ms INTEGER,
         fill_fraction REAL,
         filled_shares REAL,
+        fill_skip_reason TEXT,
         vwap_fill REAL,
         cost_fill REAL,
         cost_fill_by_level REAL,
+        bump_mid REAL,
+        bump_ask REAL,
+        markout_bump REAL,
         markout_5s_mid REAL,
         markout_5s_gross REAL,
         markout_5s_net REAL,
@@ -379,8 +454,24 @@ export class StrategyStore {
         round_id TEXT,
         binance_tick_age_ms REAL NOT NULL,
         predict_book_age_ms REAL NOT NULL,
+        predict_transit_lag_ms REAL,
+        predict_clock_calibrated INTEGER,
         cross_feed_skew_ms REAL NOT NULL,
         sync_lag_ms REAL NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS sync_telemetry_1m (
+        minute_ts_ms INTEGER PRIMARY KEY,
+        utc_day TEXT NOT NULL,
+        sample_count INTEGER NOT NULL,
+        sync_p50_ms REAL NOT NULL,
+        sync_p95_ms REAL NOT NULL,
+        sync_p99_ms REAL NOT NULL,
+        sync_max_ms REAL NOT NULL,
+        binance_age_p95_ms REAL NOT NULL,
+        predict_transit_p95_ms REAL,
+        cross_skew_p95_ms REAL NOT NULL,
+        samples_ms_json TEXT NOT NULL
       );
 
       CREATE TABLE IF NOT EXISTS daily_params (
@@ -407,53 +498,60 @@ export class StrategyStore {
       CREATE INDEX IF NOT EXISTS idx_sig_track ON trade_signals(track, resolved);
       CREATE INDEX IF NOT EXISTS idx_sig_round ON trade_signals(round_id);
       CREATE INDEX IF NOT EXISTS idx_sync_day ON sync_telemetry(utc_day);
+      CREATE INDEX IF NOT EXISTS idx_sync1m_day ON sync_telemetry_1m(utc_day);
     `);
   }
 
-  private appendJsonl(streamName: string, record: unknown): void {
-    if (!this.jsonlDir) return;
-    appendFileSync(join(this.jsonlDir, `${streamName}.jsonl`), `${JSON.stringify(record)}\n`, 'utf8');
+  /**
+   * Idempotent schema migrations for upgrading existing v2.1 SQLite files cleanly.
+   */
+  private migrateSchema(): void {
+    const ensureColumns = (table: string, defs: ReadonlyArray<readonly [string, string]>): void => {
+      const existing = new Set(
+        (this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map(
+          (r) => r.name,
+        ),
+      );
+      for (const [col, sqlType] of defs) {
+        if (!existing.has(col)) {
+          this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${sqlType}`);
+        }
+      }
+    };
+
+    ensureColumns('rounds', [['is_removal_locked', 'INTEGER']]);
+    ensureColumns('trade_signals', [
+      ['boundary_basis_warn', 'INTEGER NOT NULL DEFAULT 0'],
+      ['bump_delay_ms', 'REAL NOT NULL DEFAULT 0'],
+      ['fill_skip_reason', 'TEXT'],
+      ['bump_mid', 'REAL'],
+      ['bump_ask', 'REAL'],
+      ['markout_bump', 'REAL'],
+    ]);
+    ensureColumns('sync_telemetry', [
+      ['predict_transit_lag_ms', 'REAL'],
+      ['predict_clock_calibrated', 'INTEGER'],
+    ]);
   }
 
-  public recordRun(runId: string, symbol: string, mode: 'LIVE_PAPER' | 'SIM', startedAtMs: number): void {
-    const stmt = this.db.prepare(`
+  private prepareStatements(): void {
+    this.stmtRecordRun = this.db.prepare(`
       INSERT OR REPLACE INTO runs (run_id, spec_version, spec_hash, started_at_ms, symbol, mode, flat_payout_primary)
       VALUES (?, ?, ?, ?, ?, ?, ?)
     `);
-    stmt.run(
-      runId,
-      STRATEGY_SPEC_V2_1.version,
-      computeSpecHash(),
-      startedAtMs,
-      symbol,
-      mode,
-      this.flatPayoutPrimary,
-    );
-  }
 
-  public upsertRound(round: RoundRecord): void {
-    const stmt = this.db.prepare(`
+    this.stmtUpsertRound = this.db.prepare(`
       INSERT OR IGNORE INTO rounds (
         round_id, market_id, symbol, starts_at_ms, ends_at_ms, s0,
-        fee_rate_bps, delay_ms, price_feed_provider, utc_day
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        fee_rate_bps, delay_ms, is_removal_locked, price_feed_provider, utc_day
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
-    stmt.run(
-      round.roundId,
-      round.marketId,
-      round.symbol,
-      round.startsAtMs,
-      round.endsAtMs,
-      round.s0,
-      round.feeRateBps,
-      round.delayMs,
-      round.priceFeedProvider,
-      round.utcDay,
-    );
-  }
 
-  public insertCalibrationSnapshot(snap: CalibrationSnapshotRecord): void {
-    const stmt = this.db.prepare(`
+    this.stmtUpdateRoundS0 = this.db.prepare(`
+      UPDATE rounds SET s0 = ? WHERE round_id = ?
+    `);
+
+    this.stmtInsertCal = this.db.prepare(`
       INSERT OR IGNORE INTO calibration_snapshots (
         round_id, market_id, utc_day, target_tau_sec, actual_tau_sec, captured_at_ms,
         s0, spot_price, perp_price, oracle_price, oracle_ts_ms,
@@ -478,7 +576,131 @@ export class StrategyStore {
         ?, ?, ?, ?
       )
     `);
-    stmt.run(
+
+    this.stmtInsertSig = this.db.prepare(`
+      INSERT OR REPLACE INTO trade_signals (
+        signal_id, round_id, market_id, utc_day, track, is_primary, excluded,
+        exclusion_reasons_json, boundary_basis_warn, momentum_tagged, momentum_blocked,
+        spot_ret_10s, spot_ret_30s, edge_threshold, latency_ms, bump_delay_ms,
+        t0_ms, remaining_sec, side, q_shares,
+        t0_bid, t0_ask, t0_mid, t0_m_star, t0_spread, t0_depth_usd,
+        t0_vwap_ask, t0_cost0, p_final, net_edge, delta_logit, sync_lag_ms
+      ) VALUES (
+        ?, ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?,
+        ?, ?, ?, ?, ?,
+        ?, ?, ?, ?,
+        ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?, ?
+      )
+    `);
+
+    this.stmtUpdateFill = this.db.prepare(`
+      UPDATE trade_signals
+      SET fill_at_ms = ?, fill_fraction = ?, filled_shares = ?, fill_skip_reason = ?,
+          vwap_fill = ?, cost_fill = ?, cost_fill_by_level = ?
+      WHERE signal_id = ?
+    `);
+
+    this.stmtUpdateBump = this.db.prepare(`
+      UPDATE trade_signals
+      SET bump_mid = ?, bump_ask = ?, markout_bump = ?
+      WHERE signal_id = ?
+    `);
+
+    this.stmtUpdateMarkout5 = this.db.prepare(`
+      UPDATE trade_signals
+      SET markout_5s_mid = ?, markout_5s_gross = ?, markout_5s_net = ?
+      WHERE signal_id = ?
+    `);
+
+    this.stmtUpdateMarkout15 = this.db.prepare(`
+      UPDATE trade_signals
+      SET markout_15s_mid = ?, markout_15s_gross = ?, markout_15s_net = ?
+      WHERE signal_id = ?
+    `);
+
+    this.stmtUpsertSync1m = this.db.prepare(`
+      INSERT OR REPLACE INTO sync_telemetry_1m (
+        minute_ts_ms, utc_day, sample_count,
+        sync_p50_ms, sync_p95_ms, sync_p99_ms, sync_max_ms,
+        binance_age_p95_ms, predict_transit_p95_ms, cross_skew_p95_ms, samples_ms_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    this.stmtSaveDailyParams = this.db.prepare(`
+      INSERT OR REPLACE INTO daily_params (
+        utc_day, frozen_at_ms, alpha, gamma, gamma_se, gamma_prob_gt_010,
+        flat_near_alpha, flat_near_beta, flat_far_alpha, flat_far_beta,
+        sync_gate_ms, sync_gate_frozen, momentum_firewall_enabled,
+        momentum_tagged_n, momentum_diff_usd, train_rounds
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+  }
+
+  /**
+   * Async non-blocking serialized JSONL append (P2-1).
+   */
+  private appendJsonlAsync(streamName: string, record: unknown): void {
+    if (!this.jsonlDir) return;
+    const filePath = join(this.jsonlDir, `${streamName}.jsonl`);
+    const line = `${JSON.stringify(record)}\n`;
+    const prev = this.jsonlChains.get(streamName) ?? Promise.resolve();
+    const next = prev
+      .then(() => appendFile(filePath, line, 'utf8'))
+      .catch(() => {
+        // Swallow async disk error to keep hot event loop alive
+      });
+    this.jsonlChains.set(streamName, next);
+  }
+
+  public async flushJsonl(): Promise<void> {
+    await Promise.all([...this.jsonlChains.values()]);
+  }
+
+  public recordRun(
+    runId: string,
+    symbol: string,
+    mode: 'LIVE_PAPER' | 'SIM',
+    startedAtMs: number,
+  ): void {
+    this.stmtRecordRun.run(
+      runId,
+      STRATEGY_SPEC_V2_1.version,
+      computeSpecHash(),
+      startedAtMs,
+      symbol,
+      mode,
+      this.flatPayoutPrimary,
+    );
+  }
+
+  public upsertRound(round: RoundRecord): void {
+    this.stmtUpsertRound.run(
+      round.roundId,
+      round.marketId,
+      round.symbol,
+      round.startsAtMs,
+      round.endsAtMs,
+      round.s0,
+      round.feeRateBps,
+      round.delayMs,
+      round.isRemovalLocked === undefined || round.isRemovalLocked === null
+        ? null
+        : round.isRemovalLocked
+          ? 1
+          : 0,
+      round.priceFeedProvider,
+      round.utcDay,
+    );
+  }
+
+  public updateRoundS0(roundId: string, s0: number): void {
+    this.stmtUpdateRoundS0.run(s0, roundId);
+  }
+
+  public insertCalibrationSnapshot(snap: CalibrationSnapshotRecord): void {
+    this.stmtInsertCal.run(
       snap.roundId,
       snap.marketId,
       snap.utcDay,
@@ -536,26 +758,11 @@ export class StrategyStore {
       snap.binanceTickAgeMs,
       JSON.stringify(snap.breakerFlags),
     );
-    this.appendJsonl('calibration_snapshots', snap);
+    this.appendJsonlAsync('calibration_snapshots', snap);
   }
 
   public insertTradeSignal(sig: TradeSignalRecord): void {
-    const stmt = this.db.prepare(`
-      INSERT OR REPLACE INTO trade_signals (
-        signal_id, round_id, market_id, utc_day, track, is_primary, excluded,
-        exclusion_reasons_json, momentum_tagged, momentum_blocked, spot_ret_10s, spot_ret_30s,
-        edge_threshold, latency_ms, t0_ms, remaining_sec, side, q_shares,
-        t0_bid, t0_ask, t0_mid, t0_m_star, t0_spread, t0_depth_usd,
-        t0_vwap_ask, t0_cost0, p_final, net_edge, delta_logit, sync_lag_ms
-      ) VALUES (
-        ?, ?, ?, ?, ?, ?, ?,
-        ?, ?, ?, ?, ?,
-        ?, ?, ?, ?, ?, ?,
-        ?, ?, ?, ?, ?, ?,
-        ?, ?, ?, ?, ?, ?
-      )
-    `);
-    stmt.run(
+    this.stmtInsertSig.run(
       sig.signalId,
       sig.roundId,
       sig.marketId,
@@ -564,12 +771,14 @@ export class StrategyStore {
       sig.isPrimary ? 1 : 0,
       sig.excluded ? 1 : 0,
       JSON.stringify(sig.exclusionReasons),
+      sig.boundaryBasisWarn ? 1 : 0,
       sig.momentumTagged ? 1 : 0,
       sig.momentumBlocked ? 1 : 0,
       sig.spotRet10s,
       sig.spotRet30s,
       sig.edgeThreshold,
       sig.latencyMs,
+      sig.bumpDelayMs ?? 0,
       sig.t0Ms,
       sig.remainingSec,
       sig.side,
@@ -587,20 +796,15 @@ export class StrategyStore {
       sig.deltaLogit,
       sig.syncLagMs,
     );
-    this.appendJsonl('trade_signals', sig);
+    this.appendJsonlAsync('trade_signals', sig);
   }
 
   public updateTradeFill(fill: FillUpdate): void {
-    const stmt = this.db.prepare(`
-      UPDATE trade_signals
-      SET fill_at_ms = ?, fill_fraction = ?, filled_shares = ?,
-          vwap_fill = ?, cost_fill = ?, cost_fill_by_level = ?
-      WHERE signal_id = ?
-    `);
-    stmt.run(
+    this.stmtUpdateFill.run(
       fill.fillAtMs,
       fill.fillFraction,
       fill.filledShares,
+      fill.fillSkipReason ?? null,
       fill.vwapFill,
       fill.costFill,
       fill.costFillByLevel,
@@ -608,38 +812,66 @@ export class StrategyStore {
     );
   }
 
+  public updateTradeBump(bump: BumpMarkoutUpdate): void {
+    this.stmtUpdateBump.run(bump.bumpMid, bump.bumpAsk, bump.markoutBump, bump.signalId);
+  }
+
   public updateTradeMarkout(markout: MarkoutUpdate): void {
-    const colPrefix = markout.horizonSec === 5 ? 'markout_5s' : 'markout_15s';
-    const stmt = this.db.prepare(`
-      UPDATE trade_signals
-      SET ${colPrefix}_mid = ?, ${colPrefix}_gross = ?, ${colPrefix}_net = ?
-      WHERE signal_id = ?
-    `);
+    const stmt = markout.horizonSec === 5 ? this.stmtUpdateMarkout5 : this.stmtUpdateMarkout15;
     stmt.run(markout.markoutMid, markout.markoutGross, markout.markoutNet, markout.signalId);
   }
 
-  public recordSyncTelemetry(sample: {
-    tsMs: number;
-    utcDay: string;
-    roundId: string | null;
-    binanceTickAgeMs: number;
-    predictBookAgeMs: number;
-    crossFeedSkewMs: number;
-    syncLagMs: number;
-  }): void {
-    const stmt = this.db.prepare(`
-      INSERT INTO sync_telemetry (
-        ts_ms, utc_day, round_id, binance_tick_age_ms, predict_book_age_ms, cross_feed_skew_ms, sync_lag_ms
-      ) VALUES (?, ?, ?, ?, ?, ?, ?)
-    `);
-    stmt.run(
-      sample.tsMs,
-      sample.utcDay,
-      sample.roundId,
-      sample.binanceTickAgeMs,
-      sample.predictBookAgeMs,
-      sample.crossFeedSkewMs,
-      sample.syncLagMs,
+  /**
+   * Buffer sync telemetry in memory and write 1 aggregated row per minute to `sync_telemetry_1m`.
+   */
+  public recordSyncTelemetry(sample: SyncTelemetrySample): void {
+    const minuteTsMs = Math.floor(sample.tsMs / 60_000) * 60_000;
+    if (this.pendingSyncBucket && this.pendingSyncBucket.minuteTsMs !== minuteTsMs) {
+      this.flushSyncTelemetry();
+    }
+    if (!this.pendingSyncBucket) {
+      this.pendingSyncBucket = {
+        minuteTsMs,
+        utcDay: sample.utcDay,
+        syncLags: [],
+        binanceAges: [],
+        predictTransits: [],
+        crossSkews: [],
+      };
+    }
+    this.pendingSyncBucket.syncLags.push(Math.round(sample.syncLagMs));
+    this.pendingSyncBucket.binanceAges.push(Math.round(sample.binanceTickAgeMs));
+    this.pendingSyncBucket.crossSkews.push(Math.round(sample.crossFeedSkewMs));
+    if (sample.predictTransitLagMs !== undefined && sample.predictTransitLagMs !== null) {
+      this.pendingSyncBucket.predictTransits.push(Math.round(sample.predictTransitLagMs));
+    }
+  }
+
+  public flushSyncTelemetry(): void {
+    const b = this.pendingSyncBucket;
+    if (!b || b.syncLags.length === 0) return;
+    this.pendingSyncBucket = null;
+
+    const p50 = quantile(b.syncLags, 0.5);
+    const p95 = quantile(b.syncLags, 0.95);
+    const p99 = quantile(b.syncLags, 0.99);
+    const maxLag = Math.max(...b.syncLags);
+    const binP95 = quantile(b.binanceAges, 0.95);
+    const predP95 = b.predictTransits.length > 0 ? quantile(b.predictTransits, 0.95) : null;
+    const skewP95 = quantile(b.crossSkews, 0.95);
+
+    this.stmtUpsertSync1m.run(
+      b.minuteTsMs,
+      b.utcDay,
+      b.syncLags.length,
+      p50,
+      p95,
+      p99,
+      maxLag,
+      binP95,
+      predP95,
+      skewP95,
+      JSON.stringify(b.syncLags),
     );
   }
 
@@ -688,13 +920,13 @@ export class StrategyStore {
       `);
 
       for (const s of signals) {
-        const ff = s.fill_fraction ?? 0;
-        const pnl0 = computeTradePnl(ff, s.cost_fill, outcome, s.side, 0);
-        const pnl05 = computeTradePnl(ff, s.cost_fill, outcome, s.side, 0.5);
+        // P1-6: If fill_fraction is NULL (missing book data), keep PnL NULL (never coerce to 0!)
+        const pnl0 = computeTradePnl(s.fill_fraction, s.cost_fill, outcome, s.side, 0);
+        const pnl05 = computeTradePnl(s.fill_fraction, s.cost_fill, outcome, s.side, 0.5);
         const pnlPrimary =
           this.flatPayoutPrimary === 0.5
             ? pnl05
-            : computeTradePnl(ff, s.cost_fill, outcome, s.side, this.flatPayoutPrimary);
+            : computeTradePnl(s.fill_fraction, s.cost_fill, outcome, s.side, this.flatPayoutPrimary);
         updateSig.run(outcome, pnl0, pnl05, pnlPrimary, s.signal_id);
       }
 
@@ -706,15 +938,7 @@ export class StrategyStore {
   }
 
   public saveDailyParams(rec: DailyParamsRecord): void {
-    const stmt = this.db.prepare(`
-      INSERT OR REPLACE INTO daily_params (
-        utc_day, frozen_at_ms, alpha, gamma, gamma_se, gamma_prob_gt_010,
-        flat_near_alpha, flat_near_beta, flat_far_alpha, flat_far_beta,
-        sync_gate_ms, sync_gate_frozen, momentum_firewall_enabled,
-        momentum_tagged_n, momentum_diff_usd, train_rounds
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-    stmt.run(
+    this.stmtSaveDailyParams.run(
       rec.utcDay,
       rec.frozenAtMs,
       rec.alpha,
@@ -734,10 +958,20 @@ export class StrategyStore {
     );
   }
 
-  public getLatestDailyParams(): (DailyParamsRecord & { fusion: FusionParams }) | null {
-    const row = this.db
-      .prepare(`SELECT * FROM daily_params ORDER BY utc_day DESC LIMIT 1`)
-      .get() as Record<string, unknown> | undefined;
+  /**
+   * Retrieve latest frozen daily params strictly prior to `beforeUtcDay` when supplied (P2-2).
+   */
+  public getLatestDailyParams(
+    beforeUtcDay?: string,
+  ): (DailyParamsRecord & { fusion: FusionParams }) | null {
+    const row = (beforeUtcDay
+      ? this.db
+          .prepare(`SELECT * FROM daily_params WHERE utc_day < ? ORDER BY utc_day DESC LIMIT 1`)
+          .get(beforeUtcDay)
+      : this.db.prepare(`SELECT * FROM daily_params ORDER BY utc_day DESC LIMIT 1`).get()) as
+      | Record<string, unknown>
+      | undefined;
+
     if (!row) return null;
     const rec: DailyParamsRecord = {
       utcDay: String(row.utc_day),
@@ -814,8 +1048,9 @@ export class StrategyStore {
     }
     const sql = `
       SELECT signal_id, round_id, utc_day, track, is_primary, excluded, exclusion_reasons_json,
-             momentum_tagged, momentum_blocked, side, latency_ms, t0_ms,
-             fill_fraction, cost_fill,
+             boundary_basis_warn, momentum_tagged, momentum_blocked, side, latency_ms, bump_delay_ms, t0_ms,
+             fill_fraction, fill_skip_reason, cost_fill,
+             bump_mid, bump_ask, markout_bump,
              markout_5s_gross, markout_5s_net, markout_15s_gross, markout_15s_net,
              outcome, pnl_flat0, pnl_flat05, pnl_primary
       FROM trade_signals
@@ -831,32 +1066,56 @@ export class StrategyStore {
       isPrimary: Number(r.is_primary) === 1,
       excluded: Number(r.excluded) === 1,
       exclusionReasons: JSON.parse(String(r.exclusion_reasons_json)) as string[],
+      boundaryBasisWarn: Number(r.boundary_basis_warn ?? 0) === 1,
       momentumTagged: Number(r.momentum_tagged) === 1,
       momentumBlocked: Number(r.momentum_blocked) === 1,
       side: String(r.side) as Side,
       latencyMs: Number(r.latency_ms),
+      bumpDelayMs: Number(r.bump_delay_ms ?? 0),
       t0Ms: Number(r.t0_ms),
-      fillFraction: Number(r.fill_fraction ?? 0),
+      fillFraction: r.fill_fraction === null ? null : Number(r.fill_fraction),
+      fillSkipReason: r.fill_skip_reason === null ? null : String(r.fill_skip_reason),
       costFill: r.cost_fill === null ? null : Number(r.cost_fill),
+      bumpMid: r.bump_mid === null ? null : Number(r.bump_mid),
+      bumpAsk: r.bump_ask === null ? null : Number(r.bump_ask),
+      markoutBump: r.markout_bump === null ? null : Number(r.markout_bump),
       markout5sGross: r.markout_5s_gross === null ? null : Number(r.markout_5s_gross),
       markout5sNet: r.markout_5s_net === null ? null : Number(r.markout_5s_net),
       markout15sGross: r.markout_15s_gross === null ? null : Number(r.markout_15s_gross),
       markout15sNet: r.markout_15s_net === null ? null : Number(r.markout_15s_net),
       outcome: String(r.outcome) as RoundOutcome,
-      pnlFlat0: Number(r.pnl_flat0 ?? 0),
-      pnlFlat05: Number(r.pnl_flat05 ?? 0),
-      pnlPrimary: Number(r.pnl_primary ?? 0),
+      pnlFlat0: r.pnl_flat0 === null ? null : Number(r.pnl_flat0),
+      pnlFlat05: r.pnl_flat05 === null ? null : Number(r.pnl_flat05),
+      pnlPrimary: r.pnl_primary === null ? null : Number(r.pnl_primary),
     }));
   }
 
   public getSyncLagSamples(beforeUtcDay?: string): number[] {
-    const sql = beforeUtcDay
+    this.flushSyncTelemetry();
+    const out: number[] = [];
+
+    // 1. Minute-aggregated table (primary fast path)
+    const sql1m = beforeUtcDay
+      ? `SELECT samples_ms_json FROM sync_telemetry_1m WHERE utc_day < ?`
+      : `SELECT samples_ms_json FROM sync_telemetry_1m`;
+    const rows1m = (beforeUtcDay
+      ? this.db.prepare(sql1m).all(beforeUtcDay)
+      : this.db.prepare(sql1m).all()) as Array<{ samples_ms_json: string }>;
+    for (const r of rows1m) {
+      const parsed = JSON.parse(r.samples_ms_json) as number[];
+      for (let i = 0; i < parsed.length; i++) out.push(parsed[i]!);
+    }
+
+    // 2. Legacy per-second rows if opening an older v2.1 DB
+    const sqlLegacy = beforeUtcDay
       ? `SELECT sync_lag_ms FROM sync_telemetry WHERE utc_day < ?`
       : `SELECT sync_lag_ms FROM sync_telemetry`;
-    const rows = (beforeUtcDay
-      ? this.db.prepare(sql).all(beforeUtcDay)
-      : this.db.prepare(sql).all()) as Array<{ sync_lag_ms: number }>;
-    return rows.map((r) => Number(r.sync_lag_ms));
+    const legacyRows = (beforeUtcDay
+      ? this.db.prepare(sqlLegacy).all(beforeUtcDay)
+      : this.db.prepare(sqlLegacy).all()) as Array<{ sync_lag_ms: number }>;
+    for (const r of legacyRows) out.push(Number(r.sync_lag_ms));
+
+    return out;
   }
 
   public getObservedUtcDays(): string[] {
@@ -867,6 +1126,7 @@ export class StrategyStore {
   }
 
   public close(): void {
+    this.flushSyncTelemetry();
     this.db.close();
   }
 }

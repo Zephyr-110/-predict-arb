@@ -2,7 +2,7 @@ import { runDailyWalkForwardFreeze } from '../analytics/walkForward.ts';
 import { loadDotEnv } from '../config/envLoader.ts';
 import { computeSpecHash, loadRuntimeConfig, STRATEGY_SPEC_V2_1 } from '../config/specV21.ts';
 import { PaperTradingEngine, type ActiveRoundContext } from '../engine/paperRunner.ts';
-import { BinanceDualFeed } from '../feeds/binanceWs.ts';
+import { BinanceDualFeed, calibrateBinanceClock } from '../feeds/binanceWs.ts';
 import {
   PredictRoundBoundaryOracleFeed,
   PythHermesOracleFeed,
@@ -14,6 +14,7 @@ import {
   type PredictMarketInfo,
 } from '../feeds/predictRest.ts';
 import { PredictWsClient } from '../feeds/predictWs.ts';
+import { normalizeYesOrderbook } from '../math/orderbook.ts';
 import { StrategyStore, toUtcDay } from '../storage/store.ts';
 
 loadDotEnv();
@@ -28,9 +29,13 @@ async function main(): Promise<void> {
   const runId = `live_paper_${Date.now()}`;
   store.recordRun(runId, cfg.targetSymbol, 'LIVE_PAPER', Date.now());
 
-  console.log(`[PAPER] Starting Predict.fun 5m Strategy v${STRATEGY_SPEC_V2_1.version} (specHash=${computeSpecHash()})`);
+  console.log(
+    `[PAPER] Starting Predict.fun 5m Strategy v${STRATEGY_SPEC_V2_1.version} (specHash=${computeSpecHash()})`,
+  );
   console.log(`[PAPER] ${STRATEGY_SPEC_V2_1.disclaimer}`);
-  console.log(`[PAPER] Network=${cfg.predictNetwork} Symbol=${cfg.targetSymbol} DB=${cfg.dbPath}`);
+  console.log(
+    `[PAPER] Network=${cfg.predictNetwork} Symbol=${cfg.targetSymbol} FlatPrimary=${cfg.flatPayoutPrimary} DeductPending=${cfg.deductPendingSettlements} DB=${cfg.dbPath}`,
+  );
 
   const today = toUtcDay(Date.now());
   const initFrozen = runDailyWalkForwardFreeze(store, today, Date.now());
@@ -40,6 +45,7 @@ async function main(): Promise<void> {
 
   const engine = new PaperTradingEngine(store, {
     flatPayoutPrimary: cfg.flatPayoutPrimary,
+    oracleMode: 'BOUNDARY',
     hooks: {
       onUtcDayRollover(newUtcDay, nowMs) {
         const res = runDailyWalkForwardFreeze(store, newUtcDay, nowMs);
@@ -55,9 +61,28 @@ async function main(): Promise<void> {
     },
   });
 
+  // P0-2: Calibrate Binance server clock offset on startup (and refresh every 10 minutes)
+  const syncBinanceClock = async (): Promise<void> => {
+    try {
+      const cal = await calibrateBinanceClock(cfg.binanceSpotRestUrl, 3);
+      engine.setBinanceClockOffsetMs(cal.clockOffsetMs);
+      console.log(
+        `[CLOCK] Binance offset=${cal.clockOffsetMs.toFixed(1)}ms medianRTT=${cal.medianRttMs.toFixed(1)}ms`,
+      );
+    } catch (err) {
+      console.warn(
+        `[CLOCK] Binance clock calibration failed (will retry): ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  };
+  await syncBinanceClock();
+
   const rest = new PredictRestClient(cfg);
-  const predictWs = new PredictWsClient(cfg);
-  const binance = new BinanceDualFeed(cfg);
+  const predictWs = new PredictWsClient(cfg, {
+    orderbookOptions: { deductPendingSettlements: cfg.deductPendingSettlements },
+  });
+  // P0-3 revision: Paper mode MUST pass includeAggTrade: false
+  const binance = new BinanceDualFeed(cfg, { includeAggTrade: false });
   const boundaryOracle = new PredictRoundBoundaryOracleFeed();
   let activeOracle: OracleFeedAdapter = boundaryOracle;
   let pythFeedIdStarted: string | null = null;
@@ -67,7 +92,12 @@ async function main(): Promise<void> {
 
   const attachOracle = (adapter: OracleFeedAdapter): void => {
     adapter.on('print', (p) => {
-      engine.onOraclePrint(p.price, p.oracleTsMs);
+      const updated = engine.onOraclePrint(p.price, p.oracleTsMs);
+      if (!updated) {
+        console.log(
+          `[ORACLE:${adapter.providerName}] Skipped print ts=${p.oracleTsMs} (no matching historical 1s spot bar or duplicate ts)`,
+        );
+      }
     });
     adapter.on('error', (err) => {
       console.error(`[ORACLE:${adapter.providerName}] ${err.message}`);
@@ -77,7 +107,6 @@ async function main(): Promise<void> {
   attachOracle(boundaryOracle);
 
   binance.on('spot', (ev) => {
-    // Only use bookTicker (primary 1s price) + aggTrade fallback if needed
     if (ev.source === 'bookTicker') {
       engine.onSpotTick(
         { price: ev.price, tsMs: ev.localRecvMs, bid: ev.bid, ask: ev.ask },
@@ -89,6 +118,9 @@ async function main(): Promise<void> {
     // Strictly breaker-only
     engine.onPerpPrice(ev.price);
   });
+  binance.on('reconnect', ({ stream, reason, attempt }) => {
+    console.warn(`[BINANCE:${stream}] Watchdog/reconnect triggered (reason=${reason}, attempt=${attempt})`);
+  });
   binance.on('error', ({ stream, error }) => {
     console.error(`[BINANCE:${stream}] ${error.message}`);
   });
@@ -96,7 +128,44 @@ async function main(): Promise<void> {
   predictWs.on('open', () => {
     console.log('[PREDICT-WS] Connected (permessage-deflate active)');
   });
+  predictWs.on('heartbeat', () => {
+    engine.setPredictClockOffsetMs(predictWs.getClockOffsetMs());
+  });
+  predictWs.on('reconnectScheduled', ({ reason, attempt }) => {
+    console.warn(`[PREDICT-WS] Reconnect scheduled (reason=${reason}, attempt=${attempt})`);
+  });
+  // P0-3: On reconnect, wipe stale book cache and REST-align active orderbooks
+  predictWs.on('reconnected', ({ marketIds }) => {
+    console.warn(`[PREDICT-WS] Reconnected -> clearing cache & REST-aligning ${marketIds.join(',')}`);
+    for (const mid of marketIds) {
+      engine.bookBuffer.clearMarket(mid);
+      void rest
+        .getOrderbook(mid)
+        .then((raw) => {
+          const book = normalizeYesOrderbook(raw, {
+            deductPendingSettlements: cfg.deductPendingSettlements,
+          });
+          engine.onOrderbook(book);
+        })
+        .catch((err) => {
+          console.warn(
+            `[PREDICT-WS] REST align failed for market ${mid}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        });
+    }
+  });
+  predictWs.on('droppedOrderbook', ({ marketId, incomingVersion, lastVersion }) => {
+    console.warn(
+      `[PREDICT-WS] Dropped out-of-order book market=${marketId} version=${incomingVersion} < ${lastVersion}`,
+    );
+  });
   predictWs.on('orderbook', ({ book }) => {
+    if (book.pendingComparison) {
+      const pc = book.pendingComparison;
+      console.log(
+        `[PENDING-CMP] market=${book.marketId} deducted=${pc.deducted} askLvls=${pc.pendingAskLevels} bidLvls=${pc.pendingBidLevels} rawAsk0=${pc.rawBestAskShares} afterDeductAsk0=${pc.afterDeductBestAskShares}`,
+      );
+    }
     engine.onOrderbook(book);
   });
   predictWs.on('tradingStatus', ({ marketId, data }) => {
@@ -111,8 +180,14 @@ async function main(): Promise<void> {
     const startPrice = Number(
       (data.variantData as Record<string, unknown> | undefined)?.startPrice ?? data.startPrice,
     );
-    if (currentRound && currentRound.marketId === marketId && Number.isFinite(startPrice) && startPrice > 0) {
-      currentRound.s0 = startPrice;
+    if (
+      currentRound &&
+      currentRound.marketId === marketId &&
+      Number.isFinite(startPrice) &&
+      startPrice > 0
+    ) {
+      // P2-2: Sync SQLite rounds.s0 alongside activeRound.s0
+      engine.updateActiveRoundS0(marketId, startPrice);
       boundaryOracle.pushRoundBoundaryPrice(marketId, startPrice, currentRound.startsAtMs);
     }
   });
@@ -126,7 +201,7 @@ async function main(): Promise<void> {
     const endsAtMs = m.endsAtMs ?? startsAtMs + STRATEGY_SPEC_V2_1.round.durationSec * 1000;
     const s0 = m.variantData?.startPrice ?? null;
     if (s0 === null || !Number.isFinite(s0) || s0 <= 0) {
-      return; // Wait until official S0 is published
+      return;
     }
 
     if (currentRound && currentRound.marketId === m.id) return;
@@ -139,7 +214,7 @@ async function main(): Promise<void> {
     const roundId = `${m.id}_${startsAtMs}`;
     const feeRateBps = m.feeRateBps ?? STRATEGY_SPEC_V2_1.trigger.defaultFeeRate * 10000;
     if (feeRateBps !== 200) {
-      console.warn(`[WARN] Market ${m.id} feeRateBps=${feeRateBps} differs from v2.1 default 200!`);
+      console.warn(`[WARN] Market ${m.id} feeRateBps=${feeRateBps} differs from default 200!`);
     }
 
     currentRound = {
@@ -151,6 +226,7 @@ async function main(): Promise<void> {
       s0,
       feeRateBps,
       delayMs: m.delayMs,
+      isRemovalLocked: m.isRemovalLocked,
       priceFeedProvider: m.variantData?.priceFeedProvider ?? 'UNKNOWN',
       tradingOpen: m.tradingStatus === 'OPEN' || m.tradingStatus === 'ACTIVE' || m.status === 'OPEN',
     };
@@ -159,7 +235,6 @@ async function main(): Promise<void> {
     predictWs.subscribeMarket(m.id);
     boundaryOracle.pushRoundBoundaryPrice(m.id, s0, startsAtMs);
 
-    // Auto-start Pyth Hermes SSE if market uses PYTH and exposes priceFeedId
     if (
       (cfg.oracleProvider === 'auto' || cfg.oracleProvider === 'pyth-hermes') &&
       m.variantData?.priceFeedProvider?.toUpperCase() === 'PYTH' &&
@@ -169,12 +244,15 @@ async function main(): Promise<void> {
       if (activeOracle !== boundaryOracle) activeOracle.stop();
       pythFeedIdStarted = m.variantData.priceFeedId;
       activeOracle = new PythHermesOracleFeed(m.variantData.priceFeedId, cfg.pythHermesUrl);
+      engine.setOracleMode('LIVE_STREAM');
       attachOracle(activeOracle);
-      console.log(`[ORACLE] Attached Pyth Hermes SSE feed ${pythFeedIdStarted}`);
+      console.log(`[ORACLE] Attached Pyth Hermes SSE feed ${pythFeedIdStarted} (LIVE_STREAM mode)`);
+    } else if (activeOracle === boundaryOracle) {
+      engine.setOracleMode('BOUNDARY');
     }
 
     console.log(
-      `[ROUND] Active market=${m.id} S0=${s0} ends=${new Date(endsAtMs).toISOString()} provider=${currentRound.priceFeedProvider} feeBps=${feeRateBps} delayMs=${m.delayMs ?? 'none'}`,
+      `[ROUND] Active market=${m.id} S0=${s0} ends=${new Date(endsAtMs).toISOString()} provider=${currentRound.priceFeedProvider} mode=${engine.getOracleMode()} feeBps=${feeRateBps} speedBump=${m.delayMs ?? 'none'}ms(locked=${m.isRemovalLocked ?? 'n/a'})`,
     );
   };
 
@@ -193,7 +271,6 @@ async function main(): Promise<void> {
       console.error(`[DISCOVERY] ${err instanceof Error ? err.message : String(err)}`);
     }
 
-    // Check ended rounds for official endPrice resolution
     const now = Date.now();
     for (const [roundId, r] of unresolvedRounds.entries()) {
       if (now < r.endsAtMs + 2000) continue;
@@ -208,7 +285,9 @@ async function main(): Promise<void> {
           console.log(`[SETTLED] round=${roundId} S0=${r.s0} end=${endPrice} outcome=${outcome}`);
         }
       } catch (err) {
-        console.error(`[SETTLE-POLL] ${roundId}: ${err instanceof Error ? err.message : String(err)}`);
+        console.error(
+          `[SETTLE-POLL] ${roundId}: ${err instanceof Error ? err.message : String(err)}`,
+        );
       }
     }
   };
@@ -231,11 +310,15 @@ async function main(): Promise<void> {
     void pollDiscoveryAndSettlement();
   }, 5000);
 
+  const clockTimer = setInterval(() => {
+    void syncBinanceClock();
+  }, 600_000);
+
   const statusTimer = setInterval(() => {
     const vol = engine.volatility.getSnapshot();
     const b = engine.basis.getState();
     console.log(
-      `[HEARTBEAT] coldStart=${vol.coldStart} (${vol.slowReturnCount}/60m) sigmaEff=${vol.sigmaEff.toFixed(5)} sSigma=${vol.sSigma.toFixed(3)} basisEwma=${(b.basisEwma * 1e4).toFixed(2)}bps badTicks=${vol.badTicksFiltered}`,
+      `[HEARTBEAT] coldStart=${vol.coldStart} (${vol.slowReturnCount}/60m) sigmaEff=${vol.sigmaEff.toFixed(5)} sSigma=${vol.sSigma.toFixed(3)} basisEwma=${(b.basisEwma * 1e4).toFixed(2)}bps mode=${engine.getOracleMode()} badTicks=${vol.badTicksFiltered} droppedBooks=${predictWs.droppedOutOfOrderCount}`,
     );
   }, 60_000);
 
@@ -243,13 +326,16 @@ async function main(): Promise<void> {
     console.log('\n[PAPER] Shutting down cleanly...');
     clearInterval(tickTimer);
     clearInterval(pollTimer);
+    clearInterval(clockTimer);
     clearInterval(statusTimer);
     binance.close();
     predictWs.close();
     activeOracle.stop();
     boundaryOracle.stop();
-    store.close();
-    process.exit(0);
+    void store.flushJsonl().finally(() => {
+      store.close();
+      process.exit(0);
+    });
   };
 
   process.on('SIGINT', shutdown);

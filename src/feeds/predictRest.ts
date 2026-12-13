@@ -10,6 +10,13 @@ export interface CryptoUpDownVariantData {
   endPrice?: number | null;
 }
 
+export interface PredictSpeedBump {
+  delayMs: number | null;
+  isRemovalLocked: boolean | null;
+  liveDelayMs: number | null;
+  liveFrom: string | null;
+}
+
 export interface PredictMarketInfo {
   id: string;
   title: string;
@@ -19,7 +26,10 @@ export interface PredictMarketInfo {
   tradingStatus: string;
   marketVariant: string;
   feeRateBps: number | null;
+  makerFeeBps: number | null;
   delayMs: number | null;
+  isRemovalLocked: boolean | null;
+  speedBump: PredictSpeedBump | null;
   startsAtMs: number | null;
   endsAtMs: number | null;
   rulesText: string;
@@ -41,6 +51,10 @@ function asNum(v: unknown): number | null {
     if (Number.isFinite(parsed)) return parsed;
   }
   return null;
+}
+
+function asBool(v: unknown): boolean | null {
+  return typeof v === 'boolean' ? v : null;
 }
 
 function asDateMs(v: unknown): number | null {
@@ -104,6 +118,42 @@ function parseVariantData(raw: Record<string, unknown>): CryptoUpDownVariantData
   };
 }
 
+function parseSpeedBump(raw: Record<string, unknown>): PredictSpeedBump | null {
+  const sb = asRecord(raw.speedBump);
+  if (!sb) return null;
+  return {
+    delayMs: asNum(sb.delayMs),
+    isRemovalLocked: asBool(sb.isRemovalLocked),
+    liveDelayMs: asNum(sb.liveDelayMs),
+    liveFrom: typeof sb.liveFrom === 'string' ? sb.liveFrom : null,
+  };
+}
+
+function parseWindowFromSlug(slug: string): { startsAtMs: number; endsAtMs: number } | null {
+  // Matches slugs like "btc-updown-5m-1797163800" or "btc-updown-15m-1797165900"
+  const m = slug.match(/-(\d+)m-(\d{10})$/i);
+  if (!m) return null;
+  const durationMin = Number(m[1]);
+  const startSec = Number(m[2]);
+  if (!Number.isFinite(durationMin) || !Number.isFinite(startSec) || durationMin <= 0) return null;
+  const startsAtMs = startSec * 1000;
+  return { startsAtMs, endsAtMs: startsAtMs + durationMin * 60_000 };
+}
+
+function parseWindowFromRewards(raw: Record<string, unknown>): {
+  startsAtMs: number | null;
+  endsAtMs: number | null;
+} {
+  const rewards = asRecord(raw.rewards);
+  const schedule = rewards && Array.isArray(rewards.schedule) ? rewards.schedule : [];
+  const first = asRecord(schedule[0]);
+  if (!first) return { startsAtMs: null, endsAtMs: null };
+  return {
+    startsAtMs: asDateMs(first.startsAt),
+    endsAtMs: asDateMs(first.endsAt),
+  };
+}
+
 export function normalizeMarket(
   raw: Record<string, unknown>,
   fallbackCategorySlug = '',
@@ -118,18 +168,45 @@ export function normalizeMarket(
     })
     .filter(Boolean);
 
+  const categorySlug = asStr(raw.categorySlug, fallbackCategorySlug);
+  const slug = asStr(raw.slug);
+  const speedBump = parseSpeedBump(raw);
+
+  // Nested speedBump.delayMs takes precedence (verified on live Predict.fun JSON)
+  const delayMs =
+    speedBump?.delayMs ?? asNum(raw.delayMs ?? raw.speedBumpMs ?? raw.liveDelayMs);
+  const isRemovalLocked =
+    speedBump?.isRemovalLocked ?? asBool(raw.isRemovalLocked);
+
+  const rewardsWin = parseWindowFromRewards(raw);
+  const slugWin = parseWindowFromSlug(categorySlug || slug);
+
+  const startsAtMs =
+    asDateMs(raw.startsAt ?? raw.startTime ?? raw.openTime) ??
+    rewardsWin.startsAtMs ??
+    slugWin?.startsAtMs ??
+    null;
+  const endsAtMs =
+    asDateMs(raw.endsAt ?? raw.endTime ?? raw.closeTime ?? raw.resolvesAt) ??
+    rewardsWin.endsAtMs ??
+    slugWin?.endsAtMs ??
+    null;
+
   return {
     id,
     title: asStr(raw.title ?? raw.question ?? raw.name),
-    slug: asStr(raw.slug),
-    categorySlug: asStr(raw.categorySlug, fallbackCategorySlug),
+    slug,
+    categorySlug,
     status: asStr(raw.status, 'UNKNOWN').toUpperCase(),
     tradingStatus: asStr(raw.tradingStatus ?? raw.status, 'UNKNOWN').toUpperCase(),
     marketVariant: asStr(raw.marketVariant ?? raw.variant, 'UNKNOWN').toUpperCase(),
     feeRateBps: asNum(raw.feeRateBps),
-    delayMs: asNum(raw.delayMs ?? raw.speedBumpMs ?? raw.liveDelayMs),
-    startsAtMs: asDateMs(raw.startsAt ?? raw.startTime ?? raw.openTime ?? raw.createdAt),
-    endsAtMs: asDateMs(raw.endsAt ?? raw.endTime ?? raw.closeTime ?? raw.resolvesAt),
+    makerFeeBps: asNum(raw.makerFeeBps),
+    delayMs,
+    isRemovalLocked,
+    speedBump,
+    startsAtMs,
+    endsAtMs,
     rulesText: asStr(raw.description ?? raw.rules ?? raw.resolutionCriteria),
     outcomes,
     variantData: parseVariantData(raw),
@@ -161,7 +238,7 @@ export class PredictRestClient {
   private readonly apiKey: string;
   private readonly timeoutMs: number;
 
-  constructor(config: Pick<RuntimeConfig, 'predictRestUrl' | 'predictApiKey'>, timeoutMs = 10000) {
+  constructor(config: Pick<RuntimeConfig, 'predictRestUrl' | 'predictApiKey'>, timeoutMs = 12000) {
     this.baseUrl = config.predictRestUrl.replace(/\/+$/, '');
     this.apiKey = config.predictApiKey;
     this.timeoutMs = timeoutMs;
@@ -182,17 +259,31 @@ export class PredictRestClient {
       headers['x-api-key'] = this.apiKey;
     }
 
-    const res = await fetch(url, {
-      method: 'GET',
-      headers,
-      signal: AbortSignal.timeout(this.timeoutMs),
-    });
+    let lastErr: unknown = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const res = await fetch(url, {
+          method: 'GET',
+          headers,
+          signal: AbortSignal.timeout(this.timeoutMs),
+        });
 
-    if (!res.ok) {
-      const text = await res.text().catch(() => '');
-      throw new Error(`Predict REST ${path} failed (${res.status}): ${text.slice(0, 300)}`);
+        if (!res.ok) {
+          const text = await res.text().catch(() => '');
+          // Don't retry 4xx auth/not_found errors
+          if (res.status >= 400 && res.status < 500) {
+            throw new Error(`Predict REST ${path} failed (${res.status}): ${text.slice(0, 300)}`);
+          }
+          throw new Error(`Predict REST ${path} retryable (${res.status}): ${text.slice(0, 300)}`);
+        }
+        return await res.json();
+      } catch (err) {
+        lastErr = err;
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes('failed (4')) throw err;
+      }
     }
-    return res.json();
+    throw lastErr;
   }
 
   public async listSeries(marketVariant = 'CRYPTO_UP_DOWN'): Promise<Record<string, unknown>[]> {
@@ -250,6 +341,7 @@ export class PredictRestClient {
   ): Promise<PredictMarketInfo[]> {
     const asset = targetSymbol.replace(/USDT$|USD$|BUSD$|USDC$/i, '').toUpperCase();
     const collected = new Map<string, PredictMarketInfo>();
+    let lastError: unknown = null;
 
     // 1. Try /v1/categories first (embeds child markets per round)
     try {
@@ -268,8 +360,8 @@ export class PredictRestClient {
           if (norm.id) collected.set(norm.id, norm);
         }
       }
-    } catch {
-      // Fallback below
+    } catch (err) {
+      lastError = err;
     }
 
     // 2. Also query /v1/markets directly
@@ -284,19 +376,36 @@ export class PredictRestClient {
           collected.set(m.id, m);
         }
       }
-    } catch {
-      // Surface if completely empty below
+    } catch (err) {
+      if (collected.size === 0) lastError = err;
     }
 
+    if (collected.size === 0 && lastError) {
+      throw lastError;
+    }
+
+    const nowMs = Date.now();
     const all = [...collected.values()];
     const matches = all.filter((m) => {
+      // Strictly exclude resolved, closed, cancelled, or already-expired rounds
+      if (
+        m.status === 'RESOLVED' ||
+        m.status === 'CANCELLED' ||
+        m.tradingStatus === 'CLOSED' ||
+        m.tradingStatus === 'RESOLVED'
+      ) {
+        return false;
+      }
+      if (m.endsAtMs !== null && m.endsAtMs <= nowMs) {
+        return false;
+      }
       const hay = `${m.title} ${m.slug} ${m.categorySlug} ${m.variantData?.priceFeedSymbol ?? ''}`.toUpperCase();
       const assetMatch =
         hay.includes(asset) ||
         (asset === 'BTC' && hay.includes('BITCOIN')) ||
         (asset === 'ETH' && hay.includes('ETHEREUM'));
       const is5m =
-        /\b5\s*M\b|\b5[\s-]*MIN/i.test(hay) ||
+        /(?:^|[\s_-])5\s*M(?:$|[\s_-])|\b5[\s-]*MIN/i.test(hay) ||
         (m.startsAtMs !== null &&
           m.endsAtMs !== null &&
           Math.abs(m.endsAtMs - m.startsAtMs - 300_000) <= 15_000);

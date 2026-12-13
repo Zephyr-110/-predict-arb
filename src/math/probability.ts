@@ -172,7 +172,7 @@ export function computeFullProbabilities(params: {
 }): ProbabilityOutput {
   const eps = STRATEGY_SPEC_V2_1.probability.logitClampEps;
   const flatPayoutPrimary =
-    params.flatPayoutPrimary ?? STRATEGY_SPEC_V2_1.execution.flatPayoutLockedV21;
+    params.flatPayoutPrimary ?? STRATEGY_SPEC_V2_1.execution.flatPayoutPrimaryDefault;
 
   const { pContUp, zScoreCenter } = computeGaussHermiteUpProb(
     params.st,

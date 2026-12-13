@@ -3,6 +3,7 @@ import {
   evaluateDecisionGates,
   formatDecisionReportMarkdown,
 } from '../analytics/decisionGates.ts';
+import { STRATEGY_SPEC_V2_1 } from '../config/specV21.ts';
 import { runSyntheticSimulation } from '../engine/syntheticSim.ts';
 import { StrategyStore } from '../storage/store.ts';
 
@@ -30,7 +31,9 @@ function main(): void {
     }
   }
 
-  console.log(`Running deterministic Strategy v2.1 simulation: ${days} days x ${roundsPerDay} rounds/day (seed=${seed})...`);
+  console.log(
+    `Running deterministic Strategy v${STRATEGY_SPEC_V2_1.version} simulation: ${days} days x ${roundsPerDay} rounds/day (seed=${seed})...`,
+  );
   const t0 = Date.now();
   const store = new StrategyStore(dbPath);
   try {

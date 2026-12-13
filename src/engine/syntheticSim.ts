@@ -15,18 +15,20 @@ export interface SyntheticSimOptions {
   marketLogitNoise?: number;
   /** Flat outcome probability injected artificially to exercise Beta(0.5, 99.5) */
   syntheticFlatProb?: number;
-  /** Simulated sync lag in ms */
+  /** Simulated Predict transit lag in ms */
   syncLagMs?: number;
+  /** Simulated Predict speedBump delayMs (default 150ms matching live mainnet) */
+  speedBumpDelayMs?: number;
 }
 
 /**
  * Deterministic multi-day synthetic replay harness exercising:
  * - 60-minute live 1s spot cold start
- * - Basis EWMA + oracle prints + occasional perp-spot breaker spikes
- * - 5-minute rounds with realistic Predict.fun Yes-axis L2 books & 500ms/800ms book drift
+ * - Basis EWMA + oracle prints (aligned via historical 1s spot lookup) + occasional perp-spot spikes
+ * - 5-minute rounds with Predict.fun Yes-axis L2 books, 150ms speedBump, & 500ms/800ms book drift
  * - Daily UTC walk-forward parameter freeze
  * - Unconditional {240, 180, 120, 60, 30}s calibration snapshots
- * - All shadow tracks, excluded shadow records, and 5s/15s markouts
+ * - All shadow tracks, reason-deduped excluded shadows, speedBump & 5s/15s markouts
  */
 export function runSyntheticSimulation(
   store: StrategyStore,
@@ -37,11 +39,13 @@ export function runSyntheticSimulation(
   const marketLogitNoise = options.marketLogitNoise ?? 0.22;
   const syntheticFlatProb = options.syntheticFlatProb ?? 0.004;
   const syncLagMs = options.syncLagMs ?? 120;
+  const speedBumpDelayMs = options.speedBumpDelayMs ?? 150;
 
-  const startEpochMs = Date.UTC(2026, 11, 14, 0, 0, 0); // 2026-12-14T00:00:00Z
+  const startEpochMs = Date.UTC(2026, 11, 14, 0, 0, 0);
   store.recordRun(`sim_${Date.now()}`, 'BTCUSDT', 'SIM', startEpochMs);
 
   const engine = new PaperTradingEngine(store, {
+    oracleMode: 'LIVE_STREAM',
     hooks: {
       onUtcDayRollover(newUtcDay, nowMs) {
         const res = runDailyWalkForwardFreeze(store, newUtcDay, nowMs);
@@ -53,13 +57,14 @@ export function runSyntheticSimulation(
       },
     },
   });
+  // Synthetic clocks are perfectly aligned (offset = 0ms)
+  engine.setBinanceClockOffsetMs(0);
+  engine.setPredictClockOffsetMs(0);
 
-  // Base BTC price & per-second volatility (~0.0012 per minute => 0.0012 / sqrt(60) per sec)
   let spotPrice = 95_000;
-  let oracleBasis = 0.00005; // +0.5 bps
-  let nowMs = startEpochMs - 3660 * 1000; // Start 61 minutes early for full 60m cold start
+  let oracleBasis = 0.00005;
+  let nowMs = startEpochMs - 3660 * 1000;
 
-  // 1. Cold-start warmup: 61 minutes of live 1s spot ticks (NO kline seeding)
   const trueSigmaPerMin = 0.0012;
   const sigmaPerSec = trueSigmaPerMin / Math.sqrt(60);
   const spotHistory: number[] = [];
@@ -70,7 +75,10 @@ export function runSyntheticSimulation(
     spotHistory.push(spotPrice);
     if (spotHistory.length > 30) spotHistory.shift();
 
-    engine.onSpotTick({ price: spotPrice, tsMs: nowMs, bid: spotPrice - 0.5, ask: spotPrice + 0.5 }, nowMs);
+    engine.onSpotTick(
+      { price: spotPrice, tsMs: nowMs, bid: spotPrice - 0.5, ask: spotPrice + 0.5 },
+      nowMs,
+    );
     engine.onPerpPrice(spotPrice * (1 + 0.0001 * rng.nextGaussian()));
 
     if (sec % 15 === 0) {
@@ -99,7 +107,7 @@ export function runSyntheticSimulation(
     ];
     return normalizeYesOrderbook({
       marketId,
-      version: Math.floor(tsMs / 100),
+      version: Math.floor(tsMs / 50),
       updateTimestampMs: Math.max(0, tsMs - syncLagMs),
       localRecvMs: tsMs,
       asks,
@@ -135,20 +143,18 @@ export function runSyntheticSimulation(
         endsAtMs: roundEndMs,
         s0,
         feeRateBps: 200,
-        delayMs: 0,
+        delayMs: speedBumpDelayMs,
+        isRemovalLocked: true,
         priceFeedProvider: 'CHAINLINK',
         tradingOpen: true,
       });
 
-      // Occasional per-round mispricing bias to simulate stale/noisy market quotes
       const roundMMBias = marketLogitNoise * rng.nextGaussian();
 
-      // Simulate 300 seconds of the round with sub-second (500ms/800ms) book updates
       for (let sec = 1; sec <= 300; sec++) {
         const tsMs = roundStartMs + sec * 1000;
         const remainingSec = 300 - sec;
 
-        // Regime volatility variation
         const localVolMult = 0.8 + 0.4 * Math.sin((day * 24 + rIdx) * 0.25);
         spotPrice *= Math.exp(sigmaPerSec * localVolMult * rng.nextGaussian());
         spotHistory.push(spotPrice);
@@ -159,7 +165,6 @@ export function runSyntheticSimulation(
           tsMs,
         );
 
-        // Occasional perp-spot dislocation (> 10bps) in ~3% of rounds to exercise exclusion shadow
         const perpDislocation =
           rIdx % 31 === 5 && sec >= 110 && sec <= 150 ? 0.0014 : 0.0001 * rng.nextGaussian();
         engine.onPerpPrice(spotPrice * Math.exp(perpDislocation));
@@ -169,23 +174,33 @@ export function runSyntheticSimulation(
           engine.onOraclePrint(spotPrice * Math.exp(oracleBasis), tsMs);
         }
 
-        // Market maker prices off lagged spot + noise
         const laggedIdx = Math.max(0, spotHistory.length - 1 - marketLagSec);
         const mmSpot = spotHistory[laggedIdx] ?? spotPrice;
         const tauMin = Math.max(remainingSec, 1) / 60;
-        const mmZ = Math.log((mmSpot * Math.exp(oracleBasis)) / s0) / (trueSigmaPerMin * Math.sqrt(tauMin));
-        const mmLogit = Math.log(clip(normalCdf(mmZ), 0.02, 0.98) / (1 - clip(normalCdf(mmZ), 0.02, 0.98))) + roundMMBias * 0.55;
+        const mmZ =
+          Math.log((mmSpot * Math.exp(oracleBasis)) / s0) /
+          (trueSigmaPerMin * Math.sqrt(tauMin));
+        const mmLogit =
+          Math.log(clip(normalCdf(mmZ), 0.02, 0.98) / (1 - clip(normalCdf(mmZ), 0.02, 0.98))) +
+          roundMMBias * 0.55;
         const fairUpAtT0 = clip(1 / (1 + Math.exp(-mmLogit)), 0.03, 0.97);
 
-        // Push book at tsMs
         const wideSpread = rIdx % 23 === 7 && sec === 120;
         engine.onOrderbook(makeL2Book(marketId, fairUpAtT0, tsMs, wideSpread));
         engine.onTick(tsMs);
 
-        // Simulate realistic intra-second L2 updates at +500ms & +800ms (MM partially catches up to spot!)
         if (remainingSec >= 10) {
-          const trueZ = Math.log((spotPrice * Math.exp(oracleBasis)) / s0) / (trueSigmaPerMin * Math.sqrt(tauMin));
+          const trueZ =
+            Math.log((spotPrice * Math.exp(oracleBasis)) / s0) /
+            (trueSigmaPerMin * Math.sqrt(tauMin));
           const trueUp = clip(normalCdf(trueZ), 0.03, 0.97);
+
+          // Speed-bump segment (+150ms): MM catches up 10% of lag
+          if (speedBumpDelayMs > 0 && speedBumpDelayMs < 500) {
+            const fairUpBump = clip(0.9 * fairUpAtT0 + 0.1 * trueUp, 0.03, 0.97);
+            engine.onOrderbook(makeL2Book(marketId, fairUpBump, tsMs + speedBumpDelayMs, false));
+            engine.processPendingExecutions(tsMs + speedBumpDelayMs);
+          }
 
           // At +500ms MM catches up 25% of lag
           const fairUp500 = clip(0.75 * fairUpAtT0 + 0.25 * trueUp, 0.03, 0.97);
@@ -199,27 +214,27 @@ export function runSyntheticSimulation(
         }
       }
 
-      // Resolve round (inject occasional exact flat tie at syntheticFlatProb)
       const endPrice = rng.next() < syntheticFlatProb ? s0 : spotPrice * Math.exp(oracleBasis);
       engine.resolveRound(roundId, endPrice, s0, roundEndMs + 1000);
       totalRounds++;
     }
 
-    // Bridge gap between last round of day and next day so spot stays continuous without cold-start reset
     const lastRoundEndMs = dayStartMs + options.roundsPerDay * 300_000;
     const nextDayStartMs = startEpochMs + (day + 1) * 86_400_000;
     if (day < options.days - 1 && nextDayStartMs > lastRoundEndMs) {
-      // Jump cleanly and warm 1m buffer without needing 86k idle seconds:
-      // Keep rounds contiguous or run 60m bridge ticks before next day
       const bridgeStart = nextDayStartMs - 60 * 1000;
       for (let s = 1; s <= 60; s++) {
         const ts = bridgeStart + s * 1000;
         spotPrice *= Math.exp(sigmaPerSec * rng.nextGaussian());
-        engine.onSpotTick({ price: spotPrice, tsMs: ts, bid: spotPrice - 0.5, ask: spotPrice + 0.5 }, ts);
+        engine.onSpotTick(
+          { price: spotPrice, tsMs: ts, bid: spotPrice - 0.5, ask: spotPrice + 0.5 },
+          ts,
+        );
       }
     }
   }
 
+  store.flushSyncTelemetry();
   return { totalRounds, daysSimulated: options.days };
 }
 

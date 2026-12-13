@@ -19,7 +19,7 @@ import {
   type RoundRecord,
   type TradeSignalRecord,
 } from '../storage/store.ts';
-import { TriggerEngine } from './trigger.ts';
+import { TriggerEngine, type OracleMode } from './trigger.ts';
 
 export interface ActiveRoundContext {
   roundId: string;
@@ -30,6 +30,7 @@ export interface ActiveRoundContext {
   s0: number;
   feeRateBps: number;
   delayMs: number | null;
+  isRemovalLocked?: boolean | null;
   priceFeedProvider: string;
   tradingOpen: boolean;
 }
@@ -37,9 +38,11 @@ export interface ActiveRoundContext {
 interface PendingExecution {
   signal: TradeSignalRecord;
   feeRate: number;
+  bumpTargetMs: number;
+  bumpDone: boolean;
   fillTargetMs: number;
   fillDone: boolean;
-  fillFraction: number;
+  fillFraction: number | null;
   vwapFill: number | null;
   costFill: number | null;
   markout5sTargetMs: number;
@@ -49,7 +52,11 @@ interface PendingExecution {
 }
 
 /**
- * Rolling timestamped WS L2 orderbook history per market for exact t0 + Δt and markout reconstruction.
+ * Rolling timestamped WS L2 orderbook history per market for exact t0 + delayMs,
+ * t0 + Δt, and markout reconstruction.
+ *
+ * P1-6 invariant: NEVER leaks future state! Returns `null` if no snapshot exists with
+ * `localRecvMs <= targetMs` (NEVER falls back to `arr[0]`).
  */
 export class OrderbookHistoryBuffer {
   private readonly retentionMs: number;
@@ -79,12 +86,12 @@ export class OrderbookHistoryBuffer {
   }
 
   /**
-   * Reconstruct the exact L2 book state as of `targetMs` (latest snapshot with localRecvMs <= targetMs).
+   * Reconstruct exact L2 book state as of `targetMs` (latest snapshot with localRecvMs <= targetMs).
+   * Returns `null` if no snapshot <= targetMs exists (zero future leakage!).
    */
   public getSnapshotAt(marketId: string, targetMs: number): DualSideBook | null {
     const arr = this.books.get(marketId);
     if (!arr || arr.length === 0) return null;
-    // Binary search for largest index with localRecvMs <= targetMs
     let lo = 0;
     let hi = arr.length - 1;
     let best = -1;
@@ -97,7 +104,7 @@ export class OrderbookHistoryBuffer {
         hi = mid - 1;
       }
     }
-    return best >= 0 ? arr[best]! : arr[0]!;
+    return best >= 0 ? arr[best]! : null;
   }
 
   public clearMarket(marketId: string): void {
@@ -114,7 +121,7 @@ export interface PaperEngineHooks {
 }
 
 /**
- * Core deterministic Paper Trading & Shadow Calibration Engine (Strategy v2.1).
+ * Core deterministic Paper Trading & Shadow Calibration Engine (Strategy v2.2-prelaunch).
  * Shared identically between live WebSocket execution and offline synthetic replay.
  */
 export class PaperTradingEngine {
@@ -128,8 +135,11 @@ export class PaperTradingEngine {
   private readonly hooks: PaperEngineHooks;
 
   private activeRound: ActiveRoundContext | null = null;
+  private oracleMode: OracleMode = 'LIVE_STREAM';
   private lastPerpPrice: number | null = null;
   private lastSpotRecvMs: number | null = null;
+  private binanceClockOffsetMs: number | null = null;
+  private predictClockOffsetMs: number | null = null;
   private lastUtcDay: string | null = null;
 
   private fusionParams: FusionParams = createPriorFusionParams();
@@ -141,14 +151,17 @@ export class PaperTradingEngine {
 
   constructor(
     store: StrategyStore,
-    options?: { flatPayoutPrimary?: number; hooks?: PaperEngineHooks },
+    options?: {
+      flatPayoutPrimary?: number;
+      oracleMode?: OracleMode;
+      hooks?: PaperEngineHooks;
+    },
   ) {
     this.store = store;
-    this.flatPayoutPrimary =
-      options?.flatPayoutPrimary ?? STRATEGY_SPEC_V2_1.execution.flatPayoutLockedV21;
+    this.flatPayoutPrimary = options?.flatPayoutPrimary ?? store.flatPayoutPrimary;
+    this.oracleMode = options?.oracleMode ?? 'LIVE_STREAM';
     this.hooks = options?.hooks ?? {};
 
-    // Restore latest frozen daily params if DB already has history
     const saved = this.store.getLatestDailyParams();
     if (saved) {
       this.fusionParams = saved.fusion;
@@ -156,6 +169,26 @@ export class PaperTradingEngine {
       this.momentumFirewallEnabled = saved.momentumFirewallEnabled;
       this.lastUtcDay = saved.utcDay;
     }
+  }
+
+  public setOracleMode(mode: OracleMode): void {
+    this.oracleMode = mode;
+  }
+
+  public getOracleMode(): OracleMode {
+    return this.oracleMode;
+  }
+
+  public setBinanceClockOffsetMs(offsetMs: number | null): void {
+    this.binanceClockOffsetMs = offsetMs;
+  }
+
+  public setPredictClockOffsetMs(offsetMs: number | null): void {
+    this.predictClockOffsetMs = offsetMs;
+  }
+
+  public getBinanceClockOffsetMs(): number | null {
+    return this.binanceClockOffsetMs;
   }
 
   public setFrozenParams(params: {
@@ -194,10 +227,22 @@ export class PaperTradingEngine {
       s0: round.s0,
       feeRateBps: round.feeRateBps,
       delayMs: round.delayMs,
+      isRemovalLocked: round.isRemovalLocked ?? null,
       priceFeedProvider: round.priceFeedProvider,
       utcDay: toUtcDay(round.startsAtMs),
     };
     this.store.upsertRound(rec);
+  }
+
+  /**
+   * P2-2: Keep SQLite `rounds.s0` synchronized when `marketChanged` updates S0.
+   */
+  public updateActiveRoundS0(marketId: string, s0: number): boolean {
+    if (!this.activeRound || this.activeRound.marketId !== marketId) return false;
+    if (!Number.isFinite(s0) || s0 <= 0) return false;
+    this.activeRound.s0 = s0;
+    this.store.updateRoundS0(this.activeRound.roundId, s0);
+    return true;
   }
 
   public onSpotTick(tick: SpotTick, localRecvMs = tick.tsMs): boolean {
@@ -211,10 +256,18 @@ export class PaperTradingEngine {
     }
   }
 
+  /**
+   * P0-1: Always align oracle print against historical 1-second spot price at `oracleTsMs` (±1s).
+   * If historical bar is missing (`null`), STRICTLY SKIP without updating basis or falling back
+   * to `lastSpotPrice` (prevents false 5bps basis breaker on late prints or round 1).
+   */
   public onOraclePrint(oraclePrice: number, oracleTsMs: number): boolean {
-    const spot = this.volatility.getSnapshot().lastSpotPrice;
-    if (spot === null) return false;
-    return this.basis.onOraclePrint(oraclePrice, oracleTsMs, spot);
+    const histSpot = this.volatility.getPriceAtMs(
+      oracleTsMs,
+      STRATEGY_SPEC_V2_1.basis.historicalSpotToleranceSec,
+    );
+    if (histSpot === null) return false;
+    return this.basis.onOraclePrint(oraclePrice, oracleTsMs, histSpot);
   }
 
   public onOrderbook(book: DualSideBook): void {
@@ -222,10 +275,57 @@ export class PaperTradingEngine {
   }
 
   /**
-   * 1-second strategy heartbeat. Evaluates calibration snapshots, triggers, IOC fills, and markouts.
+   * Compute P0-2 compliant sync metrics:
+   * - `crossFeedSkewMs` is recorded for observability ONLY (never enters `syncLagMs`).
+   * - `predictTransitLagMs` enters `syncLagMs` ONLY when server clock offset is calibrated;
+   *   otherwise persisted for logging only.
+   */
+  public computeSyncMetrics(
+    nowMs: number,
+    book: DualSideBook,
+  ): {
+    binanceTickAgeMs: number;
+    predictBookAgeMs: number;
+    predictTransitLagMs: number | null;
+    predictClockCalibrated: boolean;
+    crossFeedSkewMs: number;
+    syncLagMs: number;
+  } {
+    const binanceTickAgeMs =
+      this.lastSpotRecvMs !== null ? Math.max(0, nowMs - this.lastSpotRecvMs) : 0;
+    const hasValidBookTs = book.updateTimestampMs > 1_000_000_000_000;
+    const predictBookAgeMs = hasValidBookTs ? Math.max(0, nowMs - book.updateTimestampMs) : 0;
+    const crossFeedSkewMs =
+      this.lastSpotRecvMs !== null ? Math.abs(this.lastSpotRecvMs - book.localRecvMs) : 0;
+
+    const rawPredictTransitLagMs = hasValidBookTs
+      ? Math.max(0, book.localRecvMs - book.updateTimestampMs)
+      : null;
+    const predictClockCalibrated = hasValidBookTs && this.predictClockOffsetMs !== null;
+    const calibratedPredictTransitLagMs = predictClockCalibrated
+      ? Math.max(0, book.localRecvMs + this.predictClockOffsetMs! - book.updateTimestampMs)
+      : null;
+
+    const syncLagMs =
+      calibratedPredictTransitLagMs !== null
+        ? Math.max(binanceTickAgeMs, calibratedPredictTransitLagMs)
+        : binanceTickAgeMs;
+
+    return {
+      binanceTickAgeMs,
+      predictBookAgeMs,
+      predictTransitLagMs: calibratedPredictTransitLagMs ?? rawPredictTransitLagMs,
+      predictClockCalibrated,
+      crossFeedSkewMs,
+      syncLagMs,
+    };
+  }
+
+  /**
+   * 1-second strategy heartbeat. Evaluates calibration snapshots, triggers, bump snapshots,
+   * IOC fills, and 5s/15s markouts.
    */
   public onTick(nowMs: number): void {
-    // 1. Check UTC day rollover -> daily walk-forward parameter freeze
     const currentDay = toUtcDay(nowMs);
     if (this.lastUtcDay !== null && currentDay > this.lastUtcDay && this.hooks.onUtcDayRollover) {
       const updated = this.hooks.onUtcDayRollover(currentDay, nowMs);
@@ -233,7 +333,6 @@ export class PaperTradingEngine {
     }
     this.lastUtcDay = currentDay;
 
-    // 2. Process pending IOC fills & 5s/15s markouts
     this.processPendingExecutions(nowMs);
 
     const round = this.activeRound;
@@ -265,20 +364,17 @@ export class PaperTradingEngine {
     const breakers = this.basis.evaluateBreakers(vol.lastSpotPrice, this.lastPerpPrice);
     const feeRate = round.feeRateBps / 10000;
 
-    const binanceTickAgeMs = Math.max(0, nowMs - this.lastSpotRecvMs);
-    const predictBookAgeMs = Math.max(0, nowMs - book.updateTimestampMs);
-    const predictTransitLagMs = Math.max(0, book.localRecvMs - book.updateTimestampMs);
-    const crossFeedSkewMs = Math.abs(this.lastSpotRecvMs - book.localRecvMs);
-    const syncLagMs = Math.max(binanceTickAgeMs, predictTransitLagMs, crossFeedSkewMs);
-
+    const sync = this.computeSyncMetrics(nowMs, book);
     this.store.recordSyncTelemetry({
       tsMs: nowMs,
       utcDay: currentDay,
       roundId: round.roundId,
-      binanceTickAgeMs,
-      predictBookAgeMs,
-      crossFeedSkewMs,
-      syncLagMs,
+      binanceTickAgeMs: sync.binanceTickAgeMs,
+      predictBookAgeMs: sync.predictBookAgeMs,
+      predictTransitLagMs: sync.predictTransitLagMs,
+      predictClockCalibrated: sync.predictClockCalibrated,
+      crossFeedSkewMs: sync.crossFeedSkewMs,
+      syncLagMs: sync.syncLagMs,
     });
 
     const prob = computeFullProbabilities({
@@ -306,7 +402,13 @@ export class PaperTradingEngine {
       if (Math.abs(remainingSec - targetTau) <= 0.6) {
         this.capturedCalTaus.add(key);
         const breakerFlags: string[] = [];
-        if (breakers.basisDeviationTripped) breakerFlags.push('BASIS_DEVIATION_BREAKER');
+        if (breakers.basisDeviationTripped) {
+          breakerFlags.push(
+            this.oracleMode === 'BOUNDARY'
+              ? 'BASIS_DEVIATION_BOUNDARY_WARN'
+              : 'BASIS_DEVIATION_BREAKER',
+          );
+        }
         if (breakers.perpSpotTripped) breakerFlags.push('PERP_SPOT_SPREAD_BREAKER');
         if (vol.coldStart) breakerFlags.push('COLD_START');
 
@@ -363,9 +465,9 @@ export class PaperTradingEngine {
           pFinalDn: prob.pFinalDn,
           netEdgeUp,
           netEdgeDn,
-          syncLagMs,
-          predictBookAgeMs,
-          binanceTickAgeMs,
+          syncLagMs: sync.syncLagMs,
+          predictBookAgeMs: sync.predictBookAgeMs,
+          binanceTickAgeMs: sync.binanceTickAgeMs,
           breakerFlags,
         });
       }
@@ -380,10 +482,12 @@ export class PaperTradingEngine {
       book,
       prob,
       breakers,
+      oracleMode: this.oracleMode,
       coldStart: vol.coldStart,
       tradingOpen: round.tradingOpen,
       feeRate,
-      syncLagMs,
+      bumpDelayMs: round.delayMs ?? 0,
+      syncLagMs: sync.syncLagMs,
       activeSyncGateMs: this.activeSyncGateMs,
       sigmaEff: vol.sigmaEff,
       spotRet10s: this.volatility.getRecentLogReturn(10),
@@ -394,12 +498,15 @@ export class PaperTradingEngine {
     for (const sig of decision.emittedSignals) {
       this.store.insertTradeSignal(sig);
       const fillTargetMs = sig.t0Ms + sig.latencyMs;
+      const bumpTargetMs = sig.t0Ms + (sig.bumpDelayMs ?? 0);
       this.pendingExecutions.push({
         signal: sig,
         feeRate,
+        bumpTargetMs,
+        bumpDone: false,
         fillTargetMs,
         fillDone: false,
-        fillFraction: 0,
+        fillFraction: null,
         vwapFill: null,
         costFill: null,
         markout5sTargetMs: fillTargetMs + STRATEGY_SPEC_V2_1.execution.markoutHorizonsMs[0],
@@ -409,7 +516,6 @@ export class PaperTradingEngine {
       });
     }
 
-    // Immediate execution pass for 0ms shadow track
     if (decision.emittedSignals.length > 0) {
       this.processPendingExecutions(nowMs);
     }
@@ -419,30 +525,70 @@ export class PaperTradingEngine {
     for (let i = this.pendingExecutions.length - 1; i >= 0; i--) {
       const p = this.pendingExecutions[i]!;
 
-      if (!p.fillDone && nowMs >= p.fillTargetMs) {
-        const bookAtFill = this.bookBuffer.getSnapshotAt(p.signal.marketId, p.fillTargetMs);
-        const asks = bookAtFill
-          ? p.signal.side === 'UP'
-            ? bookAtFill.up.asks
-            : bookAtFill.down.asks
-          : [];
-        const fillRes = simulateIocFill(asks, p.signal.t0Ask, p.signal.qShares, p.feeRate);
-        p.fillDone = true;
-        p.fillFraction = fillRes.fillFraction;
-        p.vwapFill = fillRes.vwapFill;
-        p.costFill = fillRes.costFill;
-
-        this.store.updateTradeFill({
-          signalId: p.signal.signalId,
-          fillAtMs: p.fillTargetMs,
-          fillFraction: fillRes.fillFraction,
-          filledShares: fillRes.filledShares,
-          vwapFill: fillRes.vwapFill,
-          costFill: fillRes.costFill,
-          costFillByLevel: fillRes.costFillByLevel,
-        });
+      // P1-5: Speed-bump segment anchor (t0 -> t0 + delayMs)
+      if (!p.bumpDone && nowMs >= p.bumpTargetMs) {
+        const bookAtBump = this.bookBuffer.getSnapshotAt(p.signal.marketId, p.bumpTargetMs);
+        p.bumpDone = true;
+        if (bookAtBump) {
+          const bumpMid = this.getSideMid(bookAtBump, p.signal.side);
+          const bumpAsk =
+            p.signal.side === 'UP' ? bookAtBump.up.bestAsk : bookAtBump.down.bestAsk;
+          const markoutBump = bumpMid !== null ? bumpMid - p.signal.t0Mid : null;
+          this.store.updateTradeBump({
+            signalId: p.signal.signalId,
+            bumpMid,
+            bumpAsk,
+            markoutBump,
+          });
+        } else {
+          this.store.updateTradeBump({
+            signalId: p.signal.signalId,
+            bumpMid: null,
+            bumpAsk: null,
+            markoutBump: null,
+          });
+        }
       }
 
+      // P1-6: Execution at t0 + Δt (strict NULL on missing book, NEVER pass []!)
+      if (!p.fillDone && nowMs >= p.fillTargetMs) {
+        const bookAtFill = this.bookBuffer.getSnapshotAt(p.signal.marketId, p.fillTargetMs);
+        p.fillDone = true;
+        if (bookAtFill === null) {
+          p.fillFraction = null;
+          p.vwapFill = null;
+          p.costFill = null;
+          this.store.updateTradeFill({
+            signalId: p.signal.signalId,
+            fillAtMs: p.fillTargetMs,
+            fillFraction: null,
+            filledShares: null,
+            vwapFill: null,
+            costFill: null,
+            costFillByLevel: null,
+            fillSkipReason: 'MISSING_BOOK_AT_FILL',
+          });
+        } else {
+          const asks = p.signal.side === 'UP' ? bookAtFill.up.asks : bookAtFill.down.asks;
+          const fillRes = simulateIocFill(asks, p.signal.t0Ask, p.signal.qShares, p.feeRate);
+          p.fillFraction = fillRes.fillFraction;
+          p.vwapFill = fillRes.vwapFill;
+          p.costFill = fillRes.costFill;
+
+          this.store.updateTradeFill({
+            signalId: p.signal.signalId,
+            fillAtMs: p.fillTargetMs,
+            fillFraction: fillRes.fillFraction,
+            filledShares: fillRes.filledShares,
+            vwapFill: fillRes.vwapFill,
+            costFill: fillRes.costFill,
+            costFillByLevel: fillRes.costFillByLevel,
+            fillSkipReason: null,
+          });
+        }
+      }
+
+      // Post-fill markout segment (fill -> fill + 5s / + 15s)
       if (p.fillDone && !p.markout5sDone && nowMs >= p.markout5sTargetMs) {
         this.captureMarkout(p, 5, p.markout5sTargetMs);
         p.markout5sDone = true;
@@ -453,13 +599,14 @@ export class PaperTradingEngine {
         p.markout15sDone = true;
       }
 
-      if (p.fillDone && p.markout5sDone && p.markout15sDone) {
+      if (p.bumpDone && p.fillDone && p.markout5sDone && p.markout15sDone) {
         this.pendingExecutions.splice(i, 1);
       }
     }
   }
 
   private captureMarkout(p: PendingExecution, horizonSec: 5 | 15, targetMs: number): void {
+    if (p.fillFraction === null) return;
     const book = this.bookBuffer.getSnapshotAt(p.signal.marketId, targetMs);
     if (!book) return;
     const mid = this.getSideMid(book, p.signal.side);
@@ -490,7 +637,6 @@ export class PaperTradingEngine {
     s0: number,
     resolvedAtMs: number,
   ): RoundOutcome {
-    // Flush any pending executions/markouts before final settlement
     this.processPendingExecutions(resolvedAtMs);
     const outcome: RoundOutcome =
       endPrice > s0 ? 'UP' : endPrice < s0 ? 'DOWN' : 'FLAT';

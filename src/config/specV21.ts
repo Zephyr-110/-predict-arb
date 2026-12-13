@@ -1,14 +1,21 @@
 import { createHash } from 'node:crypto';
 
 /**
- * Predict.fun 5分钟盘 策略定稿 v2.1 (Pre-Registered Locked Specification)
- * Muse × Gemini 四轮辩论锁定，2026-12-13
+ * Predict.fun 5分钟盘 策略预注册配置 v2.2-prelaunch
+ * 基线：Muse × Gemini 四轮辩论锁定 v2.1 (2026-12-13)
+ * Pre-launch 纠错变更 (2026-12-13)：
+ *   实盘核对确认 Predict.fun 5m 盘 startPrice == endPrice（平盘）按 50-50 结算（每份赔付 $0.50），
+ *   将默认 FLAT_PAYOUT_PRIMARY 由 0.0 修正为 0.5，并使校准目标 yUpFlat05 与盈亏主轨同轨；
+ *   同时保留 flatPayoutLockedV21=0.0 作为双轨历史对照列。
  * 参数为预注册先验，未经数据验证，不构成盈利证明。
  */
-export const STRATEGY_SPEC_V2_1 = Object.freeze({
-  version: '2.1',
+export const STRATEGY_SPEC_V2_2_PRELAUNCH = Object.freeze({
+  version: '2.2-prelaunch',
+  baselineVersion: '2.1',
   lockedDate: '2026-12-13',
   sourceRef: 'https://gemini.google.com/app/6abdff6e78d6d34c',
+  prelaunchChangeNote:
+    '实盘平盘 50-50 纠错：FLAT_PAYOUT_PRIMARY 默认由 0.0 升为 0.5，校准与交易主轨严格同轨。',
   disclaimer: '参数为预注册先验，未经数据验证，不构成盈利证明。',
 
   round: Object.freeze({
@@ -23,8 +30,9 @@ export const STRATEGY_SPEC_V2_1 = Object.freeze({
   basis: Object.freeze({
     halfLifeSec: 60,
     updateOnlyOnNewOraclePrint: true,
-    basisDeviationBreakerBps: 5, // |basis - ewma| > 5bps -> 禁单只影子
+    basisDeviationBreakerBps: 5, // |basis - ewma| > 5bps -> LIVE_STREAM 禁单只影子；BOUNDARY 仅打标不锁单
     perpSpotSpreadBreakerBps: 10, // |ln(perp/spot)| > 10bps -> 禁单只影子
+    historicalSpotToleranceSec: 1, // onOraclePrint 回溯 oneSecBars 容差 ±1s，缺失即跳过
   }),
 
   volatility: Object.freeze({
@@ -91,8 +99,9 @@ export const STRATEGY_SPEC_V2_1 = Object.freeze({
     primaryLatencyMs: 500, // Δt=500ms 预注册唯一主轨
     shadowLatenciesMs: Object.freeze([0, 200, 800, 1500] as const),
     markoutHorizonsMs: Object.freeze([5000, 15000] as const),
-    flatPayoutLockedV21: 0.0, // 平盘 Y=0 (预注册)
-    flatPayoutFiftyFifty: 0.5, // 实盘规则对照 (50-50)
+    flatPayoutPrimaryDefault: 0.5, // v2.2-prelaunch 默认 50-50（实盘平盘规则对齐）
+    flatPayoutLockedV21: 0.0, // v2.1 历史对照组
+    flatPayoutFiftyFifty: 0.5, // 实盘 50-50 规则
   }),
 
   decisionGates: Object.freeze({
@@ -121,9 +130,12 @@ export const STRATEGY_SPEC_V2_1 = Object.freeze({
   }),
 });
 
-export type StrategySpec = typeof STRATEGY_SPEC_V2_1;
+/** Backwards-compatible alias pointing to the active pre-registered spec (v2.2-prelaunch). */
+export const STRATEGY_SPEC_V2_1 = STRATEGY_SPEC_V2_2_PRELAUNCH;
 
-export function computeSpecHash(spec: StrategySpec = STRATEGY_SPEC_V2_1): string {
+export type StrategySpec = typeof STRATEGY_SPEC_V2_2_PRELAUNCH;
+
+export function computeSpecHash(spec: StrategySpec = STRATEGY_SPEC_V2_2_PRELAUNCH): string {
   return createHash('sha256').update(JSON.stringify(spec)).digest('hex').slice(0, 16);
 }
 
@@ -141,6 +153,7 @@ export interface RuntimeConfig {
   oracleProvider: 'auto' | 'pyth-hermes' | 'predict-round-boundary' | 'chainlink-ds';
   pythHermesUrl: string;
   flatPayoutPrimary: number;
+  deductPendingSettlements: boolean;
   dataDir: string;
   dbPath: string;
   jsonlDir: string;
@@ -161,11 +174,16 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
       ? oracleRaw
       : 'auto';
 
-  const flatPrimaryRaw = Number(env.FLAT_PAYOUT_PRIMARY ?? '0');
+  const flatPrimaryRaw = Number(
+    env.FLAT_PAYOUT_PRIMARY ?? String(STRATEGY_SPEC_V2_2_PRELAUNCH.execution.flatPayoutPrimaryDefault),
+  );
   const flatPayoutPrimary =
     Number.isFinite(flatPrimaryRaw) && flatPrimaryRaw >= 0 && flatPrimaryRaw <= 1
       ? flatPrimaryRaw
-      : 0;
+      : STRATEGY_SPEC_V2_2_PRELAUNCH.execution.flatPayoutPrimaryDefault;
+
+  const deductPendingSettlements =
+    (env.DEDUCT_PENDING_SETTLEMENTS ?? 'false').toLowerCase() === 'true';
 
   return {
     predictNetwork: network,
@@ -184,8 +202,9 @@ export function loadRuntimeConfig(env: NodeJS.ProcessEnv = process.env): Runtime
     oracleProvider,
     pythHermesUrl: (env.PYTH_HERMES_URL ?? 'https://hermes.pyth.network').replace(/\/+$/, ''),
     flatPayoutPrimary,
+    deductPendingSettlements,
     dataDir: env.DATA_DIR ?? './data',
-    dbPath: env.DB_PATH ?? './data/predict_v21.sqlite',
-    jsonlDir: env.JSONL_DIR ?? './data/jsonl',
+    dbPath: env.DB_PATH ?? './data/predict_v22_paper.sqlite',
+    jsonlDir: env.JSONL_DIR ?? './data/jsonl_v22_paper',
   };
 }

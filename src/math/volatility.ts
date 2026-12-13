@@ -289,8 +289,28 @@ export class SpotVolatilityEngine {
   }
 
   /**
+   * Look up historical 1-second spot price closest to `tsMs` within `±toleranceSec`.
+   * Returns null if no historical bar exists within tolerance (NEVER falls back to lastSpotPrice).
+   */
+  public getPriceAtMs(tsMs: number, toleranceSec = 1): number | null {
+    if (!Number.isFinite(tsMs) || toleranceSec < 0) return null;
+    const targetSec = Math.floor(tsMs / 1000);
+    const exact = this.oneSecBars.get(targetSec);
+    if (exact !== undefined && exact > 0) return exact;
+
+    const maxOffset = Math.floor(toleranceSec);
+    for (let d = 1; d <= maxOffset; d++) {
+      const before = this.oneSecBars.get(targetSec - d);
+      if (before !== undefined && before > 0) return before;
+      const after = this.oneSecBars.get(targetSec + d);
+      if (after !== undefined && after > 0) return after;
+    }
+    return null;
+  }
+
+  /**
    * Recent spot log-return over lookbackSec for momentum firewall TAGGING ONLY.
-   * Per Strategy v2.1: drift = 0, momentum NEVER enters the probability model.
+   * Per Strategy v2.1/v2.2: drift = 0, momentum NEVER enters the probability model.
    */
   public getRecentLogReturn(lookbackSec: number): number | null {
     if (this.lastProcessedSec === null || this.lastAcceptedPrice === null) return null;

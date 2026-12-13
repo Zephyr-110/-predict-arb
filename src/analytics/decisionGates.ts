@@ -1,5 +1,8 @@
 import { computeSpecHash, STRATEGY_SPEC_V2_1 } from '../config/specV21.ts';
-import { evaluateMomentumFirewallActivation, type MomentumFirewallStats } from '../engine/trigger.ts';
+import {
+  evaluateMomentumFirewallActivation,
+  type MomentumFirewallStats,
+} from '../engine/trigger.ts';
 import { mean, quantile } from '../math/stats.ts';
 import type { ResolvedTradeRow, SignalTrack, StrategyStore } from '../storage/store.ts';
 import {
@@ -21,12 +24,14 @@ export interface GateCheckResult {
 export interface TrackSummary {
   track: SignalTrack;
   signals: number;
+  missingBookCount: number;
   filledCount: number;
   avgFillFraction: number;
   evFlat0: number;
   evFlat05: number;
   evPrimary: number;
   totalPnlPrimary: number;
+  markoutBumpMean: number | null;
   markout5sGross: number | null;
   markout15sGross: number | null;
   markout5sNet: number | null;
@@ -45,10 +50,13 @@ export interface DecisionReport {
   generatedAtIso: string;
   specVersion: string;
   specHash: string;
+  flatPayoutPrimary: number;
+  calibrationUsesFlat05: boolean;
   disclaimer: string;
   verdict: 'KILL' | 'PROMOTE_CANARY' | 'CONTINUE_PAPER';
   elapsedDays: number;
   primaryTriggerCount: number;
+  primaryMissingBookCount: number;
   filledPrimaryCount: number;
   syncSampleCount: number;
   syncP50Ms: number | null;
@@ -58,6 +66,7 @@ export interface DecisionReport {
   gammaFit: GammaFitResult;
   primaryEvBootstrap: BootstrapInterval;
   primaryEvFlat05Bootstrap: BootstrapInterval;
+  primaryMarkoutBumpMean: number | null;
   markout5sGrossBootstrap: BootstrapInterval;
   markout15sGrossBootstrap: BootstrapInterval;
   shadow800msEv: number | null;
@@ -69,21 +78,33 @@ export interface DecisionReport {
 }
 
 function summarizeTrack(track: SignalTrack, rows: readonly ResolvedTradeRow[]): TrackSummary {
-  const filled = rows.filter((r) => r.fillFraction > 0);
+  // P1-6: Exclude fillFraction === null (missing book at fill) from denominator
+  const validBookRows = rows.filter((r) => r.fillFraction !== null);
+  const missingBookCount = rows.length - validBookRows.length;
+  const filled = validBookRows.filter((r) => r.fillFraction! > 0);
+
+  const mb = rows.map((r) => r.markoutBump).filter((v): v is number => v !== null);
   const m5g = filled.map((r) => r.markout5sGross).filter((v): v is number => v !== null);
   const m15g = filled.map((r) => r.markout15sGross).filter((v): v is number => v !== null);
   const m5n = filled.map((r) => r.markout5sNet).filter((v): v is number => v !== null);
   const m15n = filled.map((r) => r.markout15sNet).filter((v): v is number => v !== null);
 
+  const pnl0Vals = filled.map((r) => r.pnlFlat0).filter((v): v is number => v !== null);
+  const pnl05Vals = filled.map((r) => r.pnlFlat05).filter((v): v is number => v !== null);
+  const pnlPrimVals = filled.map((r) => r.pnlPrimary).filter((v): v is number => v !== null);
+
   return {
     track,
     signals: rows.length,
+    missingBookCount,
     filledCount: filled.length,
-    avgFillFraction: rows.length > 0 ? mean(rows.map((r) => r.fillFraction)) : 0,
-    evFlat0: filled.length > 0 ? mean(filled.map((r) => r.pnlFlat0)) : Number.NaN,
-    evFlat05: filled.length > 0 ? mean(filled.map((r) => r.pnlFlat05)) : Number.NaN,
-    evPrimary: filled.length > 0 ? mean(filled.map((r) => r.pnlPrimary)) : Number.NaN,
-    totalPnlPrimary: filled.reduce((acc, r) => acc + r.pnlPrimary, 0),
+    avgFillFraction:
+      validBookRows.length > 0 ? mean(validBookRows.map((r) => r.fillFraction!)) : Number.NaN,
+    evFlat0: pnl0Vals.length > 0 ? mean(pnl0Vals) : Number.NaN,
+    evFlat05: pnl05Vals.length > 0 ? mean(pnl05Vals) : Number.NaN,
+    evPrimary: pnlPrimVals.length > 0 ? mean(pnlPrimVals) : Number.NaN,
+    totalPnlPrimary: pnlPrimVals.reduce((acc, v) => acc + v, 0),
+    markoutBumpMean: mb.length > 0 ? mean(mb) : null,
     markout5sGross: m5g.length > 0 ? mean(m5g) : null,
     markout15sGross: m15g.length > 0 ? mean(m15g) : null,
     markout5sNet: m5n.length > 0 ? mean(m5n) : null,
@@ -92,7 +113,8 @@ function summarizeTrack(track: SignalTrack, rows: readonly ResolvedTradeRow[]): 
 }
 
 /**
- * Evaluate all Strategy v2.1 Kill Switches (6 rules) & Canary Promotion Gates (6 rules).
+ * Evaluate all Strategy v2.2-prelaunch Kill Switches (6 rules) & Canary Promotion Gates (6 rules).
+ * P1-4: Automatically aligns calibration target with `store.flatPayoutPrimary === 0.5`.
  */
 export function evaluateDecisionGates(
   store: StrategyStore,
@@ -103,12 +125,17 @@ export function evaluateDecisionGates(
   const replicates =
     options?.bootstrapReplicates ?? STRATEGY_SPEC_V2_1.decisionGates.bootstrapReplicates;
   const seed = options?.bootstrapSeed ?? STRATEGY_SPEC_V2_1.decisionGates.bootstrapSeed;
+  const useFlat05Target = store.flatPayoutPrimary === 0.5;
 
   const observedDays = store.getObservedUtcDays();
   const elapsedDays = observedDays.length;
 
   const calRows = store.getResolvedCalibrationRows();
-  const calibration = evaluateClusteredCalibration(calRows, { replicates, seed });
+  const calibration = evaluateClusteredCalibration(calRows, {
+    replicates,
+    seed,
+    useFlat05Target,
+  });
   const gammaFit = fitBayesianMarketFusion(calRows);
 
   const allTrades = store.getResolvedTrades();
@@ -129,19 +156,24 @@ export function evaluateDecisionGates(
   }
 
   const tracks = trackOrder.map((t) => summarizeTrack(t, byTrack.get(t) ?? []));
+  const primarySummary = tracks[0]!;
   const primaryRows = byTrack.get('PRIMARY_500MS') ?? [];
-  const primaryFilled = primaryRows.filter((r) => r.fillFraction > 0);
-  const shadow800Rows = (byTrack.get('SHADOW_LAT_800MS') ?? []).filter((r) => r.fillFraction > 0);
+  const primaryFilled = primaryRows.filter(
+    (r) => r.fillFraction !== null && r.fillFraction > 0 && r.pnlPrimary !== null,
+  );
+  const shadow800Rows = (byTrack.get('SHADOW_LAT_800MS') ?? []).filter(
+    (r) => r.fillFraction !== null && r.fillFraction > 0 && r.pnlPrimary !== null,
+  );
   const shadow800msEv =
-    shadow800Rows.length > 0 ? mean(shadow800Rows.map((r) => r.pnlPrimary)) : null;
+    shadow800Rows.length > 0 ? mean(shadow800Rows.map((r) => r.pnlPrimary!)) : null;
 
   const primaryEvBootstrap = bootstrapMean(
-    primaryFilled.map((r) => r.pnlPrimary),
+    primaryFilled.map((r) => r.pnlPrimary!),
     replicates,
     seed + 101,
   );
   const primaryEvFlat05Bootstrap = bootstrapMean(
-    primaryFilled.map((r) => r.pnlFlat05),
+    primaryFilled.map((r) => r.pnlFlat05!).filter((v) => v !== null),
     replicates,
     seed + 102,
   );
@@ -176,13 +208,15 @@ export function evaluateDecisionGates(
   }
   const exclusionCounterfactuals: ExclusionCounterfactual[] = [...byReason.entries()].map(
     ([reason, list]) => {
-      const filled = list.filter((r) => r.fillFraction > 0);
+      const filled = list.filter(
+        (r) => r.fillFraction !== null && r.fillFraction > 0 && r.pnlPrimary !== null,
+      );
       const m15 = filled.map((r) => r.markout15sGross).filter((v): v is number => v !== null);
       return {
         reason,
         count: list.length,
         filledCount: filled.length,
-        meanPnlPrimary: filled.length > 0 ? mean(filled.map((r) => r.pnlPrimary)) : Number.NaN,
+        meanPnlPrimary: filled.length > 0 ? mean(filled.map((r) => r.pnlPrimary!)) : Number.NaN,
         meanMarkout15sGross: m15.length > 0 ? mean(m15) : null,
       };
     },
@@ -324,10 +358,13 @@ export function evaluateDecisionGates(
     generatedAtIso: new Date().toISOString(),
     specVersion: STRATEGY_SPEC_V2_1.version,
     specHash: computeSpecHash(),
+    flatPayoutPrimary: store.flatPayoutPrimary,
+    calibrationUsesFlat05: useFlat05Target,
     disclaimer: STRATEGY_SPEC_V2_1.disclaimer,
     verdict,
     elapsedDays,
     primaryTriggerCount: primaryRows.length,
+    primaryMissingBookCount: primarySummary.missingBookCount,
     filledPrimaryCount: primaryFilled.length,
     syncSampleCount: syncSamples.length,
     syncP50Ms,
@@ -337,6 +374,7 @@ export function evaluateDecisionGates(
     gammaFit,
     primaryEvBootstrap,
     primaryEvFlat05Bootstrap,
+    primaryMarkoutBumpMean: primarySummary.markoutBumpMean,
     markout5sGrossBootstrap,
     markout15sGrossBootstrap,
     shadow800msEv,
@@ -363,13 +401,19 @@ export function formatDecisionReportMarkdown(report: DecisionReport): string {
   lines.push(`# Predict.fun 5分钟盘 策略 v${report.specVersion} 评估报告`);
   lines.push('');
   lines.push(`- **决策结论 (Verdict)**: \`${report.verdict}\``);
-  lines.push(`- **预注册 Spec Hash**: \`${report.specHash}\` (${report.disclaimer})`);
+  lines.push(
+    `- **预注册 Spec Hash**: \`${report.specHash}\` | **平盘主轨**: \`Y_flat=${report.flatPayoutPrimary}\` (校准同轨=${report.calibrationUsesFlat05 ? '50-50' : 'Y=0'})`,
+  );
+  lines.push(`- **免责声明**: ${report.disclaimer}`);
   lines.push(`- **生成时间**: ${report.generatedAtIso}`);
   lines.push(
-    `- **样本概况**: 运行 \`${report.elapsedDays}\` 天 | 校准轮次 \`${report.calibration.roundCount}\` (${report.calibration.snapshotCount} 快照) | 主轨触发 \`${report.primaryTriggerCount}\` | 主轨成交 \`${report.filledPrimaryCount}\``,
+    `- **样本概况**: 运行 \`${report.elapsedDays}\` 天 | 校准轮次 \`${report.calibration.roundCount}\` (${report.calibration.snapshotCount} 快照) | 主轨触发 \`${report.primaryTriggerCount}\` (缺盘口 \`${report.primaryMissingBookCount}\`) | 主轨成交 \`${report.filledPrimaryCount}\``,
   );
   lines.push(
     `- **同步延迟**: P50=${fmt(report.syncP50Ms, 1)}ms | P95=${fmt(report.syncP95Ms, 1)}ms | P99=${fmt(report.syncP99Ms, 1)}ms (n=${report.syncSampleCount})`,
+  );
+  lines.push(
+    `- **主轨减速带段均值 (t0→t0+delayMs)**: \`${fmt(report.primaryMarkoutBumpMean, 5)}\``,
   );
   lines.push('');
   lines.push('## 1. 判死门（任一触发即 KILL）');
@@ -400,11 +444,13 @@ export function formatDecisionReportMarkdown(report: DecisionReport): string {
   );
   lines.push('');
   lines.push('## 4. 主轨与影子轨盈亏汇总');
-  lines.push('| Track | 信号数 | 成交数 | 平均成交率 | EV (平盘Y=0) | EV (平盘Y=0.5对照) | 5s Markout(毛) | 15s Markout(毛) |');
-  lines.push('| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |');
+  lines.push(
+    '| Track | 信号数 | 缺盘口 | 成交数 | 有效成交率 | EV (主轨) | EV (平盘Y=0) | EV (平盘Y=0.5) | 减速带段(bump) | 5s Markout(毛) | 15s Markout(毛) |',
+  );
+  lines.push('| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |');
   for (const t of report.tracks) {
     lines.push(
-      `| ${t.track} | ${t.signals} | ${t.filledCount} | ${fmtPct(t.avgFillFraction)} | ${fmt(t.evFlat0, 5)} | ${fmt(t.evFlat05, 5)} | ${fmt(t.markout5sGross, 5)} | ${fmt(t.markout15sGross, 5)} |`,
+      `| ${t.track} | ${t.signals} | ${t.missingBookCount} | ${t.filledCount} | ${fmtPct(t.avgFillFraction)} | ${fmt(t.evPrimary, 5)} | ${fmt(t.evFlat0, 5)} | ${fmt(t.evFlat05, 5)} | ${fmt(t.markoutBumpMean, 5)} | ${fmt(t.markout5sGross, 5)} | ${fmt(t.markout15sGross, 5)} |`,
     );
   }
   lines.push('');

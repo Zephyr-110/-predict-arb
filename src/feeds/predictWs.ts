@@ -3,67 +3,190 @@ import type { RuntimeConfig } from '../config/specV21.ts';
 import {
   normalizeYesOrderbook,
   type DualSideBook,
+  type OrderbookNormalizeOptions,
   type RawOrderbookSnapshot,
 } from '../math/orderbook.ts';
+import { quantile } from '../math/stats.ts';
+import type { WsLike } from './binanceWs.ts';
 import { parseOrderbookPayload } from './predictRest.ts';
 
 export interface PredictWsEvents {
   open: [];
+  reconnected: [{ marketIds: string[] }];
+  reconnectScheduled: [{ reason: 'watchdog' | 'close'; attempt: number }];
   close: [{ code: number; reason: string }];
   error: [Error];
-  heartbeat: [{ serverTsMs: number; localRecvMs: number }];
+  heartbeat: [{ serverTsMs: number; localRecvMs: number; clockOffsetMs: number }];
   orderbook: [{ marketId: string; raw: RawOrderbookSnapshot; book: DualSideBook }];
+  droppedOrderbook: [{ marketId: string; incomingVersion: number; lastVersion: number }];
   tradingStatus: [{ marketId: string; data: Record<string, unknown>; localRecvMs: number }];
   marketStatus: [{ marketId: string; data: Record<string, unknown>; localRecvMs: number }];
   marketChanged: [{ marketId: string; data: Record<string, unknown>; localRecvMs: number }];
 }
 
+export interface PredictWsClientOptions {
+  /** Watchdog stall timeout in ms (default 40_000 ms: > 2x 15s heartbeat interval). */
+  stallTimeoutMs?: number;
+  watchdogIntervalMs?: number;
+  reconnectBaseMs?: number;
+  orderbookOptions?: OrderbookNormalizeOptions;
+  wsFactory?: (url: string, init?: unknown) => WsLike;
+  now?: () => number;
+}
+
 /**
  * Predict.fun WebSocket Client (`wss://ws.predict.fun/ws`).
  *
- * Verified protocol requirements:
- * - Node 24 native WebSocket automatically sends `permessage-deflate; client_max_window_bits` (RFC 7692).
- * - Authenticates via `x-api-key` header (or `?apiKey=` fallback).
- * - Echoes server 15s heartbeats (`{ method: "heartbeat", data }`) to prevent code 1000 disconnect.
- * - Subscribes to `predictOrderbook/{marketId}`, `predictTradingStatus/{marketId}`,
- *   `predictMarketStatus/{marketId}`, and `predictMarketChanged/{marketId}`.
+ * Verified protocol & resilience features:
+ * - Node 24 native WebSocket automatically sends `permessage-deflate` (RFC 7692) + `x-api-key`.
+ * - Echoes server 15s heartbeats (`{ method: "heartbeat", data }`) & calibrates server clock offset.
+ * - 40s stall watchdog closes stale socket & triggers a single clean reconnect (zero dual streams).
+ * - Monotonic orderbook `version` guard drops out-of-order / stale packets.
+ * - Clears version cache and emits `reconnected` so callers wipe book cache and REST-align.
  */
 export class PredictWsClient extends EventEmitter<PredictWsEvents> {
   private readonly wsUrl: string;
   private readonly apiKey: string;
+  private readonly stallTimeoutMs: number;
+  private readonly watchdogIntervalMs: number;
+  private readonly reconnectBaseMs: number;
+  private readonly orderbookOptions: OrderbookNormalizeOptions;
+  private readonly wsFactory: (url: string, init?: unknown) => WsLike;
+  private readonly now: () => number;
+
   private readonly activeTopics = new Set<string>();
-  private socket: WebSocket | null = null;
+  private readonly lastBookVersion = new Map<
+    string,
+    { version: number; updateTimestampMs: number }
+  >();
+  private readonly clockOffsetSamples: number[] = [];
+
+  private socket: WsLike | null = null;
+  private socketGen = 0;
+  private hasOpenedOnce = false;
   private nextRequestId = 1;
   private closedByUser = false;
   private reconnectAttempts = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private watchdogTimer: ReturnType<typeof setInterval> | null = null;
+  private connectStartMs: number | null = null;
 
   public lastHeartbeatRecvMs: number | null = null;
   public lastMessageRecvMs: number | null = null;
+  public droppedOutOfOrderCount = 0;
 
-  constructor(config: Pick<RuntimeConfig, 'predictWsUrl' | 'predictApiKey'>) {
+  constructor(
+    config: Pick<RuntimeConfig, 'predictWsUrl' | 'predictApiKey'>,
+    options?: PredictWsClientOptions,
+  ) {
     super();
     this.wsUrl = config.predictWsUrl;
     this.apiKey = config.predictApiKey;
+    this.stallTimeoutMs = options?.stallTimeoutMs ?? 40_000;
+    this.watchdogIntervalMs = options?.watchdogIntervalMs ?? 2_000;
+    this.reconnectBaseMs = options?.reconnectBaseMs ?? 1_000;
+    this.orderbookOptions = options?.orderbookOptions ?? {};
+    this.wsFactory =
+      options?.wsFactory ??
+      ((url, init) => new WebSocket(url, init as string[] | undefined));
+    this.now = options?.now ?? (() => Date.now());
+  }
+
+  /**
+   * Median estimated (predictServerTimeMs - localTimeMs) from WS heartbeats, or null if uncalibrated.
+   */
+  public getClockOffsetMs(): number | null {
+    if (this.clockOffsetSamples.length === 0) return null;
+    return quantile(this.clockOffsetSamples, 0.5);
+  }
+
+  public getSubscribedMarketIds(): string[] {
+    const ids = new Set<string>();
+    for (const topic of this.activeTopics) {
+      if (topic.startsWith('predictOrderbook/')) {
+        ids.add(topic.slice('predictOrderbook/'.length));
+      }
+    }
+    return [...ids];
+  }
+
+  public resetMarketVersion(marketId: string): void {
+    this.lastBookVersion.delete(marketId);
   }
 
   public connect(): void {
     this.closedByUser = false;
     this.openSocket();
+    this.startWatchdog();
+  }
+
+  private startWatchdog(): void {
+    if (this.watchdogTimer !== null) return;
+    this.watchdogTimer = setInterval(() => {
+      this.checkWatchdog();
+    }, this.watchdogIntervalMs);
+  }
+
+  /**
+   * Actively close and trigger ONE clean reconnect if >40s without any WS message or heartbeat.
+   */
+  public checkWatchdog(): void {
+    if (this.closedByUser || this.socket === null || this.reconnectTimer !== null) return;
+    const nowMs = this.now();
+    const refMs = Math.max(
+      this.lastMessageRecvMs ?? 0,
+      this.lastHeartbeatRecvMs ?? 0,
+      this.connectStartMs ?? 0,
+    );
+    if (refMs > 0 && nowMs - refMs > this.stallTimeoutMs) {
+      this.forceReconnect('watchdog');
+    }
+  }
+
+  private forceReconnect(reason: 'watchdog' | 'close'): void {
+    if (this.closedByUser || this.reconnectTimer !== null) return;
+    const old = this.socket;
+    this.socketGen++;
+    this.socket = null;
+    this.lastBookVersion.clear();
+    try {
+      old?.close(4000, 'watchdog timeout');
+    } catch {
+      // ignore
+    }
+    const attempt = ++this.reconnectAttempts;
+    const delayMs = Math.min(30_000, this.reconnectBaseMs * Math.pow(2, Math.min(attempt - 1, 5)));
+    this.emit('reconnectScheduled', { reason, attempt });
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this.openSocket();
+    }, delayMs);
   }
 
   private openSocket(): void {
-    if (this.closedByUser) return;
+    if (this.closedByUser || this.socket !== null) return;
+    const gen = ++this.socketGen;
+    this.connectStartMs = this.now();
 
-    // Node 24 WebSocket supports { headers } init option + permessage-deflate natively
-    const init = this.apiKey ? ({ headers: { 'x-api-key': this.apiKey } } as unknown as string[]) : undefined;
-    const ws = new WebSocket(this.wsUrl, init);
+    const init = this.apiKey ? { headers: { 'x-api-key': this.apiKey } } : undefined;
+    const ws = this.wsFactory(this.wsUrl, init);
     this.socket = ws;
 
     ws.addEventListener('open', () => {
+      if (gen !== this.socketGen) return;
       this.reconnectAttempts = 0;
+      this.connectStartMs = this.now();
+      this.lastMessageRecvMs = this.connectStartMs;
+      this.lastBookVersion.clear();
+
+      const isReconnect = this.hasOpenedOnce;
+      this.hasOpenedOnce = true;
+
       this.emit('open');
-      // Re-subscribe all tracked topics
+      if (isReconnect) {
+        this.emit('reconnected', { marketIds: this.getSubscribedMarketIds() });
+      }
+
       for (const topic of this.activeTopics) {
         this.sendJson({
           method: 'subscribe',
@@ -74,7 +197,8 @@ export class PredictWsClient extends EventEmitter<PredictWsEvents> {
     });
 
     ws.addEventListener('message', (event) => {
-      const localRecvMs = Date.now();
+      if (gen !== this.socketGen) return;
+      const localRecvMs = this.now();
       this.lastMessageRecvMs = localRecvMs;
       const text = typeof event.data === 'string' ? event.data : String(event.data);
       let msg: Record<string, unknown>;
@@ -87,13 +211,24 @@ export class PredictWsClient extends EventEmitter<PredictWsEvents> {
       const topic = typeof msg.topic === 'string' ? msg.topic : '';
       if (topic === 'heartbeat') {
         const data = msg.data;
-        // Mandatory heartbeat echo
         this.sendJson({ method: 'heartbeat', data });
         this.lastHeartbeatRecvMs = localRecvMs;
-        const serverTsMs = typeof data === 'number' ? data : Number(data);
+        const parsedTs = typeof data === 'number' ? data : Number(data);
+        const serverTsMs = Number.isFinite(parsedTs)
+          ? parsedTs > 1e12
+            ? parsedTs
+            : parsedTs * 1000
+          : localRecvMs;
+        const offset = serverTsMs - localRecvMs;
+        // Sanity check offset within ±60s to avoid non-epoch heartbeat counters polluting clock offset
+        if (Math.abs(offset) <= 60_000) {
+          this.clockOffsetSamples.push(offset);
+          if (this.clockOffsetSamples.length > 9) this.clockOffsetSamples.shift();
+        }
         this.emit('heartbeat', {
-          serverTsMs: Number.isFinite(serverTsMs) ? serverTsMs : localRecvMs,
+          serverTsMs,
           localRecvMs,
+          clockOffsetMs: offset,
         });
         return;
       }
@@ -107,7 +242,28 @@ export class PredictWsClient extends EventEmitter<PredictWsEvents> {
       if (topic.startsWith('predictOrderbook/')) {
         const marketId = topic.slice('predictOrderbook/'.length);
         const raw = parseOrderbookPayload(marketId, data, localRecvMs);
-        const book = normalizeYesOrderbook(raw);
+
+        // Monotonic version check: drop strictly older version (or stale timestamp on same version)
+        const prev = this.lastBookVersion.get(marketId);
+        if (
+          prev &&
+          (raw.version < prev.version ||
+            (raw.version === prev.version && raw.updateTimestampMs < prev.updateTimestampMs))
+        ) {
+          this.droppedOutOfOrderCount++;
+          this.emit('droppedOrderbook', {
+            marketId,
+            incomingVersion: raw.version,
+            lastVersion: prev.version,
+          });
+          return;
+        }
+        this.lastBookVersion.set(marketId, {
+          version: raw.version,
+          updateTimestampMs: raw.updateTimestampMs,
+        });
+
+        const book = normalizeYesOrderbook(raw, this.orderbookOptions);
         this.emit('orderbook', { marketId, raw, book });
       } else if (topic.startsWith('predictTradingStatus/')) {
         const marketId = topic.slice('predictTradingStatus/'.length);
@@ -122,29 +278,22 @@ export class PredictWsClient extends EventEmitter<PredictWsEvents> {
     });
 
     ws.addEventListener('error', () => {
+      if (gen !== this.socketGen) return;
       this.emit('error', new Error('Predict.fun WebSocket error'));
     });
 
     ws.addEventListener('close', (ev) => {
-      this.emit('close', { code: ev.code, reason: ev.reason });
+      if (gen !== this.socketGen) return;
+      this.socket = null;
+      this.emit('close', { code: ev.code ?? 1006, reason: ev.reason ?? '' });
       if (!this.closedByUser) {
-        this.scheduleReconnect();
+        this.forceReconnect('close');
       }
     });
   }
 
-  private scheduleReconnect(): void {
-    if (this.reconnectTimer !== null) return;
-    const delayMs = Math.min(30_000, 1000 * Math.pow(2, Math.min(this.reconnectAttempts, 5)));
-    this.reconnectAttempts++;
-    this.reconnectTimer = setTimeout(() => {
-      this.reconnectTimer = null;
-      this.openSocket();
-    }, delayMs);
-  }
-
   private sendJson(payload: Record<string, unknown>): void {
-    if (this.socket && this.socket.readyState === WebSocket.OPEN) {
+    if (this.socket && this.socket.readyState === 1 && typeof this.socket.send === 'function') {
       this.socket.send(JSON.stringify(payload));
     }
   }
@@ -180,17 +329,25 @@ export class PredictWsClient extends EventEmitter<PredictWsEvents> {
     this.unsubscribeTopic(`predictTradingStatus/${marketId}`);
     this.unsubscribeTopic(`predictMarketStatus/${marketId}`);
     this.unsubscribeTopic(`predictMarketChanged/${marketId}`);
+    this.lastBookVersion.delete(marketId);
   }
 
   public close(): void {
     this.closedByUser = true;
+    this.socketGen++;
+    if (this.watchdogTimer !== null) {
+      clearInterval(this.watchdogTimer);
+      this.watchdogTimer = null;
+    }
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
-    if (this.socket) {
-      this.socket.close(1000, 'client shutdown');
-      this.socket = null;
+    try {
+      this.socket?.close(1000, 'client shutdown');
+    } catch {
+      // ignore
     }
+    this.socket = null;
   }
 }

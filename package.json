@@ -1,6 +1,6 @@
 {
   "name": "predict-fun-5m-strategy-v21",
-  "version": "2.1.0",
+  "version": "2.2.0-prelaunch",
   "private": true,
   "type": "module",
   "description": "Predict.fun 5-minute Up/Down paper trading, shadow logging, calibration, and kill/promotion evaluation engine (Strategy v2.1)",
