@@ -116,6 +116,62 @@ export class OrderbookHistoryBuffer {
   }
 }
 
+/**
+ * Rolling millisecond-precision Binance spot tick buffer for exact `t0 + Δt` fill-time
+ * spot lookup (`fill_spot_price`).
+ *
+ * Invariants:
+ * - Zero future leakage: only considers ticks with `localRecvMs <= targetMs`.
+ * - Never impersonates with trigger-time price: strictly requires `localRecvMs > afterMsExclusive`.
+ * - Bounded memory via rolling retention pruning.
+ */
+export class SpotHistoryBuffer {
+  private readonly retentionMs: number;
+  private readonly ticks: Array<{ localRecvMs: number; price: number }> = [];
+
+  constructor(retentionMs = 60_000) {
+    this.retentionMs = retentionMs;
+  }
+
+  public push(localRecvMs: number, price: number): void {
+    if (!Number.isFinite(localRecvMs) || !Number.isFinite(price) || price <= 0) return;
+    if (this.ticks.length === 0 || localRecvMs >= this.ticks[this.ticks.length - 1]!.localRecvMs) {
+      this.ticks.push({ localRecvMs, price });
+    } else {
+      let idx = this.ticks.length - 1;
+      while (idx > 0 && this.ticks[idx - 1]!.localRecvMs > localRecvMs) idx--;
+      this.ticks.splice(idx, 0, { localRecvMs, price });
+    }
+    const cutoff = this.ticks[this.ticks.length - 1]!.localRecvMs - this.retentionMs;
+    while (this.ticks.length > 2 && this.ticks[0]!.localRecvMs < cutoff) {
+      this.ticks.shift();
+    }
+  }
+
+  /**
+   * Latest accepted spot price strictly after `afterMsExclusive` and at or before `upToMsInclusive`.
+   * Returns `null` if no fresh post-trigger tick exists (NEVER falls back to trigger-time spot price).
+   */
+  public getLatestInRange(afterMsExclusive: number, upToMsInclusive: number): number | null {
+    if (this.ticks.length === 0 || upToMsInclusive <= afterMsExclusive) return null;
+    let lo = 0;
+    let hi = this.ticks.length - 1;
+    let best = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      if (this.ticks[mid]!.localRecvMs <= upToMsInclusive) {
+        best = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (best < 0) return null;
+    const hit = this.ticks[best]!;
+    return hit.localRecvMs > afterMsExclusive ? hit.price : null;
+  }
+}
+
 export interface PaperEngineHooks {
   onUtcDayRollover?: (newUtcDay: string, nowMs: number) => {
     fusion: FusionParams;
@@ -132,6 +188,7 @@ export class PaperTradingEngine {
   public readonly volatility = new SpotVolatilityEngine();
   public readonly basis = new BasisEstimator();
   public readonly bookBuffer = new OrderbookHistoryBuffer();
+  public readonly spotBuffer = new SpotHistoryBuffer();
   public readonly trigger = new TriggerEngine();
 
   private readonly store: StrategyStore;
@@ -325,7 +382,11 @@ export class PaperTradingEngine {
 
   public onSpotTick(tick: SpotTick, localRecvMs = tick.tsMs): boolean {
     this.lastSpotRecvMs = localRecvMs;
-    return this.volatility.onSpotTick(tick);
+    const accepted = this.volatility.onSpotTick(tick);
+    if (accepted) {
+      this.spotBuffer.push(localRecvMs, tick.price);
+    }
+    return accepted;
   }
 
   public onPerpPrice(price: number): void {
@@ -676,9 +737,10 @@ export class PaperTradingEngine {
       }
 
       // P1-6 + Item 1/6: Execution at t0 + Δt (strict NULL on missing book, NEVER pass []!)
-      // Captures top-5 L2 asks for exact $25/$50 shadow sizing & 150ms->500ms cancel/spread segment.
+      // Captures top-5 L2 asks for exact $25/$50 & slippage shadows, 150ms->500ms segment, and fill_spot_price.
       if (!p.fillDone && nowMs >= p.fillTargetMs) {
         const bookAtFill = this.bookBuffer.getSnapshotAt(p.signal.marketId, p.fillTargetMs);
+        const fillSpotPrice = this.spotBuffer.getLatestInRange(p.signal.t0Ms, p.fillTargetMs);
         p.fillDone = true;
         if (bookAtFill === null) {
           p.fillFraction = null;
@@ -693,6 +755,7 @@ export class PaperTradingEngine {
             costFill: null,
             costFillByLevel: null,
             fillSkipReason: 'MISSING_BOOK_AT_FILL',
+            fillSpotPrice,
           });
         } else {
           const sideFill = p.signal.side === 'UP' ? bookAtFill.up : bookAtFill.down;
@@ -733,6 +796,7 @@ export class PaperTradingEngine {
             costFillByLevel: fillRes.costFillByLevel,
             fillSkipReason: null,
             fillL2AsksJson: JSON.stringify(asks.slice(0, 5)),
+            fillSpotPrice,
             fillMid,
             fillAsk,
             fillSpread,

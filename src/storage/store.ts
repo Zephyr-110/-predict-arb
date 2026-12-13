@@ -140,6 +140,7 @@ export interface FillUpdate {
   costFillByLevel: number | null;
   fillSkipReason?: string | null;
   fillL2AsksJson?: string | null;
+  fillSpotPrice?: number | null;
   fillMid?: number | null;
   fillAsk?: number | null;
   fillSpread?: number | null;
@@ -474,6 +475,7 @@ export class StrategyStore {
         fill_fraction REAL,
         filled_shares REAL,
         fill_skip_reason TEXT,
+        fill_spot_price REAL,
         vwap_fill REAL,
         cost_fill REAL,
         cost_fill_by_level REAL,
@@ -608,6 +610,7 @@ export class StrategyStore {
       ['bump_delay_ms', 'REAL NOT NULL DEFAULT 0'],
       ['fill_skip_reason', 'TEXT'],
       ['fill_l2_asks_json', 'TEXT'],
+      ['fill_spot_price', 'REAL'],
       ['bump_mid', 'REAL'],
       ['bump_ask', 'REAL'],
       ['bump_spread', 'REAL'],
@@ -695,7 +698,7 @@ export class StrategyStore {
       UPDATE trade_signals
       SET fill_at_ms = ?, fill_fraction = ?, filled_shares = ?, fill_skip_reason = ?,
           vwap_fill = ?, cost_fill = ?, cost_fill_by_level = ?,
-          fill_l2_asks_json = ?, fill_mid = ?, fill_ask = ?, fill_spread = ?, fill_ask_depth_usd = ?,
+          fill_l2_asks_json = ?, fill_spot_price = ?, fill_mid = ?, fill_ask = ?, fill_spread = ?, fill_ask_depth_usd = ?,
           post_bump_mid_drift = ?, post_bump_ask_shift = ?, post_bump_spread_change = ?, post_bump_depth_change_usd = ?
       WHERE signal_id = ?
     `);
@@ -964,6 +967,7 @@ export class StrategyStore {
       fill.costFill,
       fill.costFillByLevel,
       fill.fillL2AsksJson ?? null,
+      fill.fillSpotPrice ?? null,
       fill.fillMid ?? null,
       fill.fillAsk ?? null,
       fill.fillSpread ?? null,

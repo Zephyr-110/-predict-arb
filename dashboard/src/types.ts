@@ -239,6 +239,53 @@ export interface DashboardHealth {
   specHash: string;
 }
 
+export type SlippageGroupId =
+  | 'A_BASELINE'
+  | 'B_KEEP_1PCT'
+  | 'C_MILD_1C'
+  | 'D_KEEP_15PCT';
+
+export interface SlippageIncrementalSummary {
+  orderCount: number;
+  resolvedOrderCount: number;
+  extraShares: number;
+  totalPnl: number | null;
+  evPerTrigger: number | null;
+  evPerOrder: number | null;
+  markout5s: number | null;
+  markout5sCount: number;
+  markout15s: number | null;
+  markout15sCount: number;
+}
+
+export interface SlippageShadowGroupSummary {
+  id: SlippageGroupId;
+  label: string;
+  rule: string;
+  triggerCount: number;
+  resolvedTriggerCount: number;
+  unsettledTriggerCount: number;
+  filledCount: number;
+  partialFillCount: number;
+  totalFilledShares: number;
+  fillRate: number | null;
+  avgFillPrice: number | null;
+  avgCostFill: number | null;
+  evPerTrigger: number | null;
+  totalPnl: number | null;
+  incremental: SlippageIncrementalSummary;
+}
+
+export interface SlippageShadowReport {
+  totalPrimaryTriggers: number;
+  eligibleTriggerCount: number;
+  resolvedTriggerCount: number;
+  unsettledTriggerCount: number;
+  excludedNoL2: number;
+  flatPayoutPrimary: number;
+  groups: SlippageShadowGroupSummary[];
+}
+
 export interface DashboardPayload {
   serverTimeMs: number;
   hasData: boolean;
@@ -246,6 +293,7 @@ export interface DashboardPayload {
   dbError: string | null;
   topBar: DashboardTopBar;
   signalsByTrack: Record<string, DashboardTrackSignals>;
+  slippageShadow: SlippageShadowReport;
   calibration: DashboardCalibration;
   health: DashboardHealth;
 }

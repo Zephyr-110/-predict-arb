@@ -1,12 +1,18 @@
 import { useState } from 'react';
 import { useAnimatedNumber } from '../hooks/useAnimatedNumber.ts';
-import type { DashboardTrackSignals, RecentSignalItem, TrackKey } from '../types.ts';
+import type {
+  DashboardTrackSignals,
+  RecentSignalItem,
+  SlippageShadowReport,
+  TrackKey,
+} from '../types.ts';
 import { fmtCents, fmtNum, fmtPct, fmtSignedUsd, fmtTimeShort } from '../utils/format.ts';
 import { EquityCurveChart } from './EquityCurveChart.tsx';
 import { SegmentedControl } from './SegmentedControl.tsx';
 
 interface SignalsPanelProps {
   signalsByTrack: Record<string, DashboardTrackSignals>;
+  slippageShadow: SlippageShadowReport;
 }
 
 const TRACK_LABELS: ReadonlyArray<{ value: TrackKey; label: string }> = [
@@ -36,7 +42,7 @@ function formatFillStatus(sig: RecentSignalItem): string {
   }
 }
 
-export function SignalsPanel({ signalsByTrack }: SignalsPanelProps) {
+export function SignalsPanel({ signalsByTrack, slippageShadow }: SignalsPanelProps) {
   const [activeTrack, setActiveTrack] = useState<TrackKey>('PRIMARY_500MS');
   const [microTab, setMicroTab] = useState<'sizing' | 'adverse'>('sizing');
   const current = signalsByTrack[activeTrack] ?? signalsByTrack.PRIMARY_500MS;
@@ -242,6 +248,168 @@ export function SignalsPanel({ signalsByTrack }: SignalsPanelProps) {
             )}
           </div>
         </div>
+
+        {activeTrack === 'PRIMARY_500MS' && (
+          <div className="table-block slippage-block">
+            <div className="table-block-head">
+              <span className="chart-title">滑点影子（主轨 500ms 离线 L2 重演 · q=1）</span>
+              <span className="chart-sub mono">
+                有效 L2 n={slippageShadow.eligibleTriggerCount}
+                {slippageShadow.eligibleTriggerCount > 0
+                  ? `（已结 ${slippageShadow.resolvedTriggerCount}${
+                      slippageShadow.unsettledTriggerCount > 0
+                        ? ` / 待结 ${slippageShadow.unsettledTriggerCount}`
+                        : ''
+                    }）`
+                  : ''}
+                {slippageShadow.excludedNoL2 > 0
+                  ? ` · 排无L2 ${slippageShadow.excludedNoL2}`
+                  : ''}
+              </span>
+            </div>
+
+            <div className="tau-table-wrap">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>档位</th>
+                    <th className="num">触发数</th>
+                    <th className="num">成交率</th>
+                    <th className="num">均价 / 含费</th>
+                    <th className="num" title="含未成交计0，分母为全部已结触发">
+                      每触发期望
+                    </th>
+                    <th className="num">总盈亏</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {slippageShadow.groups.map((g) => (
+                    <tr key={g.id} title={g.rule}>
+                      <td className="mono">{g.label}</td>
+                      <td className="num mono">
+                        {g.triggerCount}
+                        {g.unsettledTriggerCount > 0 && (
+                          <span className="dim"> (结{g.resolvedTriggerCount})</span>
+                        )}
+                      </td>
+                      <td className="num mono">{fmtPct(g.fillRate, 1)}</td>
+                      <td className="num mono">
+                        {g.avgFillPrice !== null && g.avgCostFill !== null
+                          ? `${fmtNum(g.avgFillPrice, 3)} / ${fmtNum(g.avgCostFill, 3)}`
+                          : '—'}
+                      </td>
+                      <td className="num mono">
+                        {g.evPerTrigger !== null ? fmtSignedUsd(g.evPerTrigger, 4) : '—'}
+                      </td>
+                      <td className="num mono">
+                        {g.totalPnl !== null ? fmtSignedUsd(g.totalPnl, 3) : '—'}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="tau-table-wrap">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th title="主轨没成交或部分成交、放宽限价后多成交的子集">
+                      增量子集（多接的单）
+                    </th>
+                    <th className="num">增量单数</th>
+                    <th className="num">增量盈亏</th>
+                    <th className="num" title="增量盈亏 ÷ 全部已结主轨触发">
+                      增量每触发EV
+                    </th>
+                    <th className="num" title="5s 中间价 − 影子含费成本">
+                      增量 5s MO
+                    </th>
+                    <th className="num" title="15s 中间价 − 影子含费成本">
+                      增量 15s MO
+                    </th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {slippageShadow.groups
+                    .filter((g) => g.id !== 'A_BASELINE')
+                    .map((g) => {
+                      const inc = g.incremental;
+                      const hasInc = inc.orderCount > 0;
+                      return (
+                        <tr
+                          key={`${g.id}_inc`}
+                          title={`${g.label} 相对 A 基线多成交 ${inc.extraShares.toFixed(2)} 份（已结 ${inc.resolvedOrderCount} 单）`}
+                        >
+                          <td className="mono">{g.label} 多接</td>
+                          <td className="num mono">
+                            {inc.orderCount}
+                            {hasInc && inc.resolvedOrderCount < inc.orderCount && (
+                              <span className="dim"> (结{inc.resolvedOrderCount})</span>
+                            )}
+                          </td>
+                          <td className="num mono">
+                            {hasInc && inc.totalPnl !== null
+                              ? fmtSignedUsd(inc.totalPnl, 3)
+                              : '—'}
+                          </td>
+                          <td className="num mono">
+                            {hasInc && inc.evPerTrigger !== null
+                              ? fmtSignedUsd(inc.evPerTrigger, 4)
+                              : '—'}
+                          </td>
+                          <td
+                            className="num mono"
+                            title={
+                              inc.markout5sCount > 0
+                                ? `5s markout 有效样本 n=${inc.markout5sCount}`
+                                : undefined
+                            }
+                          >
+                            {inc.markout5s !== null ? fmtCents(inc.markout5s, true, 2) : '—'}
+                          </td>
+                          <td
+                            className="num mono"
+                            title={
+                              inc.markout15sCount > 0
+                                ? `15s markout 有效样本 n=${inc.markout15sCount}`
+                                : undefined
+                            }
+                          >
+                            {inc.markout15s !== null ? fmtCents(inc.markout15s, true, 2) : '—'}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="slippage-note">
+              <span>
+                <strong>每触发期望</strong> = 总盈亏 ÷ 全部已结触发（未成交计 0，平盘 Y=
+                {slippageShadow.flatPayoutPrimary}）；<strong>多接的单</strong> =
+                主轨未成交或部分成交、放宽后多买到的单，5s/15s MO = 后续中间价 − 影子含费成本
+                （正偏捡漏，负偏接毒单）。
+              </span>
+              {slippageShadow.eligibleTriggerCount === 0 ? (
+                <span className="mono dim">
+                  {' '}
+                  暂无带完整 L2 卖盘的主轨触发记录
+                  {slippageShadow.excludedNoL2 > 0
+                    ? `（已排除无 L2 旧行 ${slippageShadow.excludedNoL2} 笔，不以首档冒充）`
+                    : ''}
+                  。
+                </span>
+              ) : slippageShadow.resolvedTriggerCount < 30 ? (
+                <span className="mono dim">
+                  {' '}
+                  当前已结样本 n={slippageShadow.resolvedTriggerCount} 偏小，暂仅供参考。
+                </span>
+              ) : null}
+            </div>
+          </div>
+        )}
 
         <div className="table-block">
           <div className="table-block-head">

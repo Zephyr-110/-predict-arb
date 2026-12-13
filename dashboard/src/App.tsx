@@ -52,7 +52,10 @@ export function App() {
       )}
 
       <main className="mid-grid">
-        <SignalsPanel signalsByTrack={data.signalsByTrack} />
+        <SignalsPanel
+          signalsByTrack={data.signalsByTrack}
+          slippageShadow={data.slippageShadow}
+        />
         <CalibrationPanel calibration={data.calibration} />
       </main>
 

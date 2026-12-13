@@ -17,6 +17,11 @@ import {
   type SizingShadowInputTrade,
   type SizingShadowSummary,
 } from '../analytics/sizingShadow.ts';
+import {
+  evaluateSlippageShadow,
+  type SlippageShadowInputSignal,
+  type SlippageShadowReport,
+} from '../analytics/slippageShadow.ts';
 import { fitBayesianMarketFusion } from '../analytics/walkForward.ts';
 import { computeSpecHash, STRATEGY_SPEC_V2_1 } from '../config/specV21.ts';
 import type { OrderLevel, RoundOutcome, Side } from '../math/orderbook.ts';
@@ -218,6 +223,7 @@ export interface DashboardPayload {
   dbError: string | null;
   topBar: DashboardTopBar;
   signalsByTrack: Record<string, DashboardTrackSignals>;
+  slippageShadow: SlippageShadowReport;
   calibration: DashboardCalibration;
   health: DashboardHealth;
 }
@@ -413,6 +419,7 @@ function buildEmptyPayload(
       breakerFlags: [],
     },
     signalsByTrack,
+    slippageShadow: evaluateSlippageShadow([], STRATEGY_SPEC_V2_1.execution.flatPayoutPrimaryDefault),
     calibration: {
       gamma: null,
       gammaFrozen: null,
@@ -541,6 +548,7 @@ function parseL2AsksJson(raw: string | null): OrderLevel[] | null {
         }
       }
     }
+    if (parsed.length > 0 && levels.length === 0) return null;
     return levels;
   } catch {
     return null;
@@ -879,6 +887,7 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
       track: SignalTrack;
       t0_ms: number;
       side: Side;
+      p_final: number;
       net_edge: number;
       t0_ask: number;
       t0_depth_usd: number;
@@ -889,6 +898,7 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
       cost_fill: number | null;
       fill_skip_reason: string | null;
       fill_l2_asks_json: string | null;
+      fill_spot_price: number | null;
       bump_ask: number | null;
       markout_bump: number | null;
       post_bump_mid_drift: number | null;
@@ -913,6 +923,7 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
     const primaryM5Gross: number[] = [];
     const primaryM15Gross: number[] = [];
     const primaryLockIntervals: CapitalLockInterval[] = [];
+    const primarySlippageInputs: SlippageShadowInputSignal[] = [];
 
     if (hasTable('trade_signals')) {
       const sigCols = getColumns('trade_signals');
@@ -920,9 +931,10 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
 
       const allSigs = db
         .prepare(
-          `SELECT signal_id, round_id, track, t0_ms, side, net_edge, t0_ask, t0_depth_usd,
+          `SELECT signal_id, round_id, track, t0_ms, side, p_final, net_edge, t0_ask, t0_depth_usd,
                   fill_at_ms, fill_fraction, filled_shares, vwap_fill, cost_fill,
                   ${optCol('fill_skip_reason')}, ${optCol('fill_l2_asks_json')},
+                  ${optCol('fill_spot_price')},
                   ${optCol('bump_ask')}, ${optCol('markout_bump')},
                   ${optCol('post_bump_mid_drift')}, ${optCol('post_bump_ask_shift')},
                   ${optCol('post_bump_spread_change')}, ${optCol('post_bump_depth_change_usd')},
@@ -983,6 +995,25 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
             if (ff === 0) quotePulledCount++;
           }
 
+          const parsedL2Asks = parseL2AsksJson(r.fill_l2_asks_json);
+
+          // Slippage shadow input (strictly PRIMARY_500MS only; missing L2 counted as excluded_no_l2)
+          if (track === 'PRIMARY_500MS') {
+            primarySlippageInputs.push({
+              signalId: String(r.signal_id),
+              track: r.track,
+              side: r.side,
+              t0Ask: Number(r.t0_ask),
+              pFinal: Number(r.p_final),
+              feeRate: rMeta?.feeRate ?? STRATEGY_SPEC_V2_1.trigger.defaultFeeRate,
+              asksAtFill: parsedL2Asks,
+              markout5sMid: r.markout_5s_mid === null ? null : Number(r.markout_5s_mid),
+              markout15sMid: r.markout_15s_mid === null ? null : Number(r.markout_15s_mid),
+              resolved: isResolved,
+              outcome: r.outcome,
+            });
+          }
+
           // Item 1: Sizing shadow input for resolved signals
           if (isResolved && r.outcome !== null) {
             sizingInputs.push({
@@ -994,7 +1025,7 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
               fillFractionQ1: ff,
               vwapFillQ1: r.vwap_fill === null ? null : Number(r.vwap_fill),
               costFillQ1: r.cost_fill === null ? null : Number(r.cost_fill),
-              asksAtFill: parseL2AsksJson(r.fill_l2_asks_json),
+              asksAtFill: parsedL2Asks,
               outcome: r.outcome,
             });
           }
@@ -1174,6 +1205,7 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
     }
 
     const capitalOccupancy = computeCapitalOccupancy(primaryLockIntervals, elapsedDays);
+    const slippageShadow = evaluateSlippageShadow(primarySlippageInputs, flatPayoutPrimary);
 
     // 5. Sync Telemetry
     const syncSamples: number[] = [];
@@ -1430,6 +1462,7 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
       dbError: null,
       topBar,
       signalsByTrack,
+      slippageShadow,
       calibration: {
         gamma: gammaFit.trainRounds > 0 ? gammaFit.gammaHatUnconstrained : null,
         gammaFrozen: gammaFit.trainRounds > 0 ? gammaFit.gammaFrozen : null,
