@@ -15,3 +15,7 @@ export * from './engine/syntheticSim.ts';
 export * from './analytics/walkForward.ts';
 export * from './analytics/calibration.ts';
 export * from './analytics/decisionGates.ts';
+export * from './analytics/sizingShadow.ts';
+export * from './analytics/driftAndLock.ts';
+export * from './dashboard/reader.ts';
+export * from './dashboard/server.ts';

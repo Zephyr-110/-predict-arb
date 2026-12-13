@@ -166,12 +166,24 @@ async function main(): Promise<void> {
       `[PREDICT-WS] Dropped out-of-order book market=${marketId} version=${incomingVersion} < ${lastVersion}`,
     );
   });
+  // Item 8: PENDING-CMP log disabled by default; when enabled via LOG_PENDING_CMP=true, throttled to 1/60s
+  const logPendingCmpEnabled = (process.env.LOG_PENDING_CMP ?? 'false').toLowerCase() === 'true';
+  let lastPendingCmpLogMs = 0;
+  let pendingCmpSuppressed = 0;
+
   predictWs.on('orderbook', ({ book }) => {
-    if (book.pendingComparison) {
-      const pc = book.pendingComparison;
-      console.log(
-        `[PENDING-CMP] market=${book.marketId} deducted=${pc.deducted} askLvls=${pc.pendingAskLevels} bidLvls=${pc.pendingBidLevels} rawAsk0=${pc.rawBestAskShares} afterDeductAsk0=${pc.afterDeductBestAskShares}`,
-      );
+    if (logPendingCmpEnabled && book.pendingComparison) {
+      const now = Date.now();
+      if (now - lastPendingCmpLogMs >= 60_000) {
+        const pc = book.pendingComparison;
+        console.log(
+          `[PENDING-CMP] market=${book.marketId} deducted=${pc.deducted} askLvls=${pc.pendingAskLevels} bidLvls=${pc.pendingBidLevels} rawAsk0=${pc.rawBestAskShares} afterDeductAsk0=${pc.afterDeductBestAskShares} suppressed=${pendingCmpSuppressed}`,
+        );
+        lastPendingCmpLogMs = now;
+        pendingCmpSuppressed = 0;
+      } else {
+        pendingCmpSuppressed++;
+      }
     }
     engine.onOrderbook(book);
   });
@@ -286,7 +298,7 @@ async function main(): Promise<void> {
         const endPrice = updated.variantData?.endPrice;
         const outcome = inferOutcomeFromPrices(r.s0, endPrice);
         if (outcome !== null && endPrice !== null && endPrice !== undefined) {
-          engine.resolveRound(roundId, endPrice, r.s0, now);
+          engine.resolveRound(roundId, endPrice, r.s0, now, r.endsAtMs);
           boundaryOracle.pushRoundBoundaryPrice(r.marketId, endPrice, r.endsAtMs);
           unresolvedRounds.delete(roundId);
           console.log(`[SETTLED] round=${roundId} S0=${r.s0} end=${endPrice} outcome=${outcome}`);

@@ -40,6 +40,10 @@ interface PendingExecution {
   feeRate: number;
   bumpTargetMs: number;
   bumpDone: boolean;
+  bumpMid: number | null;
+  bumpAsk: number | null;
+  bumpSpread: number | null;
+  bumpAskDepthUsd: number | null;
   fillTargetMs: number;
   fillDone: boolean;
   fillFraction: number | null;
@@ -599,6 +603,10 @@ export class PaperTradingEngine {
         feeRate,
         bumpTargetMs,
         bumpDone: false,
+        bumpMid: null,
+        bumpAsk: null,
+        bumpSpread: null,
+        bumpAskDepthUsd: null,
         fillTargetMs,
         fillDone: false,
         fillFraction: null,
@@ -629,19 +637,29 @@ export class PaperTradingEngine {
             signalId: p.signal.signalId,
             bumpMid: null,
             bumpAsk: null,
+            bumpSpread: null,
+            bumpAskDepthUsd: null,
             markoutBump: null,
           });
         } else {
           const bookAtBump = this.bookBuffer.getSnapshotAt(p.signal.marketId, p.bumpTargetMs);
           if (bookAtBump) {
+            const sideBump = p.signal.side === 'UP' ? bookAtBump.up : bookAtBump.down;
             const bumpMid = this.getSideMid(bookAtBump, p.signal.side);
-            const bumpAsk =
-              p.signal.side === 'UP' ? bookAtBump.up.bestAsk : bookAtBump.down.bestAsk;
+            const bumpAsk = sideBump.bestAsk;
+            const bumpSpread = sideBump.spread;
+            const bumpAskDepthUsd = sideBump.topAskDepthUsd;
             const markoutBump = bumpMid !== null ? bumpMid - p.signal.t0MStar : null;
+            p.bumpMid = bumpMid;
+            p.bumpAsk = bumpAsk;
+            p.bumpSpread = bumpSpread;
+            p.bumpAskDepthUsd = bumpAskDepthUsd;
             this.store.updateTradeBump({
               signalId: p.signal.signalId,
               bumpMid,
               bumpAsk,
+              bumpSpread,
+              bumpAskDepthUsd,
               markoutBump,
             });
           } else {
@@ -649,13 +667,16 @@ export class PaperTradingEngine {
               signalId: p.signal.signalId,
               bumpMid: null,
               bumpAsk: null,
+              bumpSpread: null,
+              bumpAskDepthUsd: null,
               markoutBump: null,
             });
           }
         }
       }
 
-      // P1-6: Execution at t0 + Δt (strict NULL on missing book, NEVER pass []!)
+      // P1-6 + Item 1/6: Execution at t0 + Δt (strict NULL on missing book, NEVER pass []!)
+      // Captures top-5 L2 asks for exact $25/$50 shadow sizing & 150ms->500ms cancel/spread segment.
       if (!p.fillDone && nowMs >= p.fillTargetMs) {
         const bookAtFill = this.bookBuffer.getSnapshotAt(p.signal.marketId, p.fillTargetMs);
         p.fillDone = true;
@@ -674,11 +695,33 @@ export class PaperTradingEngine {
             fillSkipReason: 'MISSING_BOOK_AT_FILL',
           });
         } else {
-          const asks = p.signal.side === 'UP' ? bookAtFill.up.asks : bookAtFill.down.asks;
+          const sideFill = p.signal.side === 'UP' ? bookAtFill.up : bookAtFill.down;
+          const asks = sideFill.asks;
           const fillRes = simulateIocFill(asks, p.signal.t0Ask, p.signal.qShares, p.feeRate);
           p.fillFraction = fillRes.fillFraction;
           p.vwapFill = fillRes.vwapFill;
           p.costFill = fillRes.costFill;
+
+          const fillMid = this.getSideMid(bookAtFill, p.signal.side);
+          const fillAsk = sideFill.bestAsk;
+          const fillSpread = sideFill.spread;
+          const fillAskDepthUsd = sideFill.topAskDepthUsd;
+
+          // Item 6: Split t0+delayMs -> t0+500ms cancel/spread drift segment (only when latency > delayMs > 0)
+          const hasPostBumpSeg =
+            (p.signal.bumpDelayMs ?? 0) > 0 && p.signal.latencyMs > (p.signal.bumpDelayMs ?? 0);
+          const postBumpMidDrift =
+            hasPostBumpSeg && fillMid !== null && p.bumpMid !== null ? fillMid - p.bumpMid : null;
+          const postBumpAskShift =
+            hasPostBumpSeg && fillAsk !== null && p.bumpAsk !== null ? fillAsk - p.bumpAsk : null;
+          const postBumpSpreadChange =
+            hasPostBumpSeg && fillSpread !== null && p.bumpSpread !== null
+              ? fillSpread - p.bumpSpread
+              : null;
+          const postBumpDepthChangeUsd =
+            hasPostBumpSeg && p.bumpAskDepthUsd !== null
+              ? fillAskDepthUsd - p.bumpAskDepthUsd
+              : null;
 
           this.store.updateTradeFill({
             signalId: p.signal.signalId,
@@ -689,6 +732,15 @@ export class PaperTradingEngine {
             costFill: fillRes.costFill,
             costFillByLevel: fillRes.costFillByLevel,
             fillSkipReason: null,
+            fillL2AsksJson: JSON.stringify(asks.slice(0, 5)),
+            fillMid,
+            fillAsk,
+            fillSpread,
+            fillAskDepthUsd,
+            postBumpMidDrift,
+            postBumpAskShift,
+            postBumpSpreadChange,
+            postBumpDepthChangeUsd,
           });
         }
       }
@@ -721,6 +773,8 @@ export class PaperTradingEngine {
       p.fillFraction > 0 && p.vwapFill !== null ? p.fillFraction * (mid - p.vwapFill) : 0;
     const net =
       p.fillFraction > 0 && p.costFill !== null ? p.fillFraction * (mid - p.costFill) : 0;
+    // Item 2: Counterfactual markout on unfilled orders (fillFraction === 0)
+    const unfilledMarkout = p.fillFraction === 0 ? mid - p.signal.t0Ask : null;
 
     this.store.updateTradeMarkout({
       signalId: p.signal.signalId,
@@ -728,6 +782,7 @@ export class PaperTradingEngine {
       markoutMid: mid,
       markoutGross: gross,
       markoutNet: net,
+      unfilledMarkout,
     });
   }
 
@@ -741,11 +796,24 @@ export class PaperTradingEngine {
     endPrice: number,
     s0: number,
     resolvedAtMs: number,
+    roundEndsAtMs?: number,
   ): RoundOutcome {
     this.processPendingExecutions(resolvedAtMs);
     const outcome: RoundOutcome =
       endPrice > s0 ? 'UP' : endPrice < s0 ? 'DOWN' : 'FLAT';
-    this.store.resolveRound(roundId, endPrice, outcome, resolvedAtMs);
+
+    // Item 3: Compute exact settlement basis residual (endPrice vs estimated S_t at round end)
+    let settlementBasisResidualBps: number | null = null;
+    const endTs = roundEndsAtMs ?? resolvedAtMs;
+    const spotAtEnd = this.volatility.getPriceAtMs(endTs, 2);
+    if (spotAtEnd !== null && spotAtEnd > 0 && endPrice > 0) {
+      const estStAtEnd = this.basis.estimateSt(spotAtEnd);
+      if (estStAtEnd > 0) {
+        settlementBasisResidualBps = Math.log(endPrice / estStAtEnd) * 1e4;
+      }
+    }
+
+    this.store.resolveRound(roundId, endPrice, outcome, resolvedAtMs, settlementBasisResidualBps);
     this.trigger.resetRoundLocks(roundId);
     for (const tau of STRATEGY_SPEC_V2_1.round.calibrationTargetTauSec) {
       this.capturedCalTaus.delete(`${roundId}:${tau}`);

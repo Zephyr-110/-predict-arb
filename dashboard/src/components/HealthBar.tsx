@@ -1,5 +1,5 @@
 import type { DashboardHealth } from '../types.ts';
-import { fmtBytes, fmtDuration } from '../utils/format.ts';
+import { fmtBps, fmtBytes, fmtDuration, fmtNum } from '../utils/format.ts';
 
 interface HealthBarProps {
   health: DashboardHealth;
@@ -16,6 +16,8 @@ export function HealthBar({ health, lastUpdatedAt }: HealthBarProps) {
         : health.wsReconnectCount >= 10
           ? 'warn'
           : 'ok';
+
+  const occ = health.capitalOccupancy;
 
   return (
     <footer className="health-bar surface" aria-label="系统健康账">
@@ -57,6 +59,47 @@ export function HealthBar({ health, lastUpdatedAt }: HealthBarProps) {
         <span className="health-val mono">
           <span className={`dot is-${health.breakerStatus}`} />
           {health.breakerLabel}
+        </span>
+      </div>
+
+      <div
+        className="health-item"
+        title={`结算基差残差来源: ${health.settlementBasisResidualSource} (n=${health.settlementBasisResidualCount})`}
+      >
+        <span className="metric-label">结算基差残差 (均 / |P95|)</span>
+        <span className="health-val mono">
+          <span className={`dot is-${health.settlementBasisResidualStatus}`} />
+          {health.settlementBasisResidualCount > 0 ? (
+            <>
+              {fmtBps(health.settlementBasisResidualMeanBps, 2, true)}
+              <span className="dim">
+                {' '}
+                / {fmtNum(health.settlementBasisResidualP95Bps, 2)}
+              </span>
+            </>
+          ) : (
+            '—'
+          )}
+        </span>
+      </div>
+
+      <div
+        className="health-item"
+        title={`锁定P95=${fmtNum(occ.p95LockSec, 0)}s | 峰值并发 $25=${occ.peakConcurrentUsdAt25}U / $50=${occ.peakConcurrentUsdAt50}U`}
+      >
+        <span className="metric-label">资金占用 (锁定 / 峰值 / 周转)</span>
+        <span className="health-val mono">
+          {occ.meanLockSec !== null ? (
+            <>
+              {Math.round(occ.meanLockSec)}s
+              <span className="dim">
+                {' '}
+                · 并发{occ.peakConcurrentPositions} · {Math.round(occ.theoreticalMaxDailyTurnover ?? 0)}x/d
+              </span>
+            </>
+          ) : (
+            '—'
+          )}
         </span>
       </div>
 

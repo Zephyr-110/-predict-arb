@@ -9,7 +9,7 @@ Type=simple
 WorkingDirectory=/opt/predict-arb
 EnvironmentFile=-/opt/predict-arb/.env
 Environment=DASHBOARD_HOST=127.0.0.1
-Environment=DASHBOARD_PORT=8787
+Environment=DASHBOARD_PORT=8788
 ExecStart=/usr/bin/env node /opt/predict-arb/src/scripts/dashboard.ts
 Restart=always
 RestartSec=3

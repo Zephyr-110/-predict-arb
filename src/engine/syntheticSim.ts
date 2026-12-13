@@ -217,7 +217,7 @@ export function runSyntheticSimulation(
       }
 
       const endPrice = rng.next() < syntheticFlatProb ? s0 : spotPrice * Math.exp(oracleBasis);
-      engine.resolveRound(roundId, endPrice, s0, roundEndMs + 1000);
+      engine.resolveRound(roundId, endPrice, s0, roundEndMs + 1000, roundEndMs);
       totalRounds++;
     }
 

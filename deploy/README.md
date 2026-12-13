@@ -2,8 +2,8 @@
 
 纸盘写入进程与看板只读进程完全独立（零 IPC 耦合，读写分离）：
 - `predict-paper.service`：纸盘守护进程，唯一 SQLite WAL 写入方。
-- `predict-dashboard.service`：只读看板 HTTP 服务（`127.0.0.1:8787`），以 `DatabaseSync(dbPath, { readOnly: true })` 打开 SQLite 并托管 `dashboard/dist` 静态产物。
-- `Caddy`：反代 `predict-arb.zephyr110.com -> 127.0.0.1:8787`，自动申请并续期 HTTPS 证书。
+- `predict-dashboard.service`：只读看板 HTTP 服务（`127.0.0.1:8788`），以 `DatabaseSync(dbPath, { readOnly: true })` 打开 SQLite 并托管 `dashboard/dist` 静态产物。
+- `Caddy`：反代 `predict-arb.zephyr110.com -> 127.0.0.1:8788`，自动申请并续期 HTTPS 证书。
 
 ---
 
@@ -38,7 +38,7 @@ sudo systemctl enable --now predict-paper
 
 # 检查状态
 sudo systemctl status predict-dashboard predict-paper
-curl -s http://127.0.0.1:8787/api/health
+curl -s http://127.0.0.1:8788/api/health
 ```
 
 ## 3. 配置 Caddy 自动 HTTPS
@@ -58,7 +58,7 @@ sudo systemctl reload caddy
 ```bash
 # 1) 重启纸盘不影响看板（看板继续返回 200，状态切换为延迟/离线后自动恢复实时）
 sudo systemctl restart predict-paper
-curl -i http://127.0.0.1:8787/api/health
+curl -i http://127.0.0.1:8788/api/health
 
 # 2) 停掉看板不影响纸盘
 sudo systemctl stop predict-dashboard

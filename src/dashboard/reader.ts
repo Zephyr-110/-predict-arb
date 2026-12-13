@@ -2,9 +2,24 @@ import { existsSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { bootstrapMean, evaluateClusteredCalibration } from '../analytics/calibration.ts';
+import {
+  computeCapitalOccupancy,
+  computeRollingDriftWindow,
+  computeVolatilityCalibrationRatio,
+  type CapitalLockInterval,
+  type CapitalOccupancyStats,
+  type RollingDriftWindow,
+  type RoundVolInput,
+} from '../analytics/driftAndLock.ts';
+import {
+  SHADOW_NOTIONAL_SIZES_USD,
+  summarizeSizingShadow,
+  type SizingShadowInputTrade,
+  type SizingShadowSummary,
+} from '../analytics/sizingShadow.ts';
 import { fitBayesianMarketFusion } from '../analytics/walkForward.ts';
 import { computeSpecHash, STRATEGY_SPEC_V2_1 } from '../config/specV21.ts';
-import type { RoundOutcome, Side } from '../math/orderbook.ts';
+import type { OrderLevel, RoundOutcome, Side } from '../math/orderbook.ts';
 import type { FlatTier } from '../math/probability.ts';
 import { mean, quantile } from '../math/stats.ts';
 import type { ResolvedCalibrationRow, SignalTrack } from '../storage/store.ts';
@@ -64,10 +79,22 @@ export interface RecentSignalItem {
   fillStatus: 'FILLED' | 'PARTIAL' | 'UNFILLED' | 'MISSING_BOOK' | 'PENDING';
   pnl: number | null;
   markout5s: number | null;
+  unfilledMarkout5s: number | null;
+  unfilledMarkout15s: number | null;
   markoutBump: number | null;
   outcome: RoundOutcome | null;
   excluded: boolean;
   exclusionReasons: string[];
+}
+
+export interface PostBumpSegmentStats {
+  sampleCount: number;
+  meanMidDrift: number | null;
+  meanAskShift: number | null;
+  meanSpreadChange: number | null;
+  meanDepthChangeUsd: number | null;
+  quotePulledEligibleCount: number;
+  quotePulledRate: number | null;
 }
 
 export interface DashboardTrackSignals {
@@ -86,7 +113,14 @@ export interface DashboardTrackSignals {
   unfilledResolvedDirectionalCount: number;
   avgMarkout5s: number | null;
   avgMarkout5sNet: number | null;
+  avgMarkout15s: number | null;
+  avgUnfilledMarkout5s: number | null;
+  avgUnfilledMarkout15s: number | null;
+  adverseSelectionGap5s: number | null;
+  adverseSelectionGap15s: number | null;
   avgMarkoutBump: number | null;
+  postBumpSegment: PostBumpSegmentStats;
+  sizingShadows: SizingShadowSummary[];
   equityCurve: EquityPoint[];
   recentSignals: RecentSignalItem[];
 }
@@ -141,6 +175,12 @@ export interface DashboardCalibration {
     marketLogLoss: number;
     deltaLogLoss: number;
   }>;
+  rollingDrift: {
+    d3: RollingDriftWindow;
+    d7: RollingDriftWindow;
+    allTimeVolRatio: number | null;
+    allTimeVolRounds: number;
+  };
   killSwitches: DashboardKillSwitch[];
 }
 
@@ -159,6 +199,12 @@ export interface DashboardHealth {
   breakerStatus: SemanticStatus;
   breakerLabel: string;
   breakerFlags: string[];
+  settlementBasisResidualMeanBps: number | null;
+  settlementBasisResidualP95Bps: number | null;
+  settlementBasisResidualCount: number;
+  settlementBasisResidualSource: 'ROUND_SETTLEMENT' | 'ORACLE_SNAPSHOT' | 'NONE';
+  settlementBasisResidualStatus: SemanticStatus;
+  capitalOccupancy: CapitalOccupancyStats;
   logSizeBytes: number;
   dbSizeBytes: number;
   specVersion: string;
@@ -214,6 +260,18 @@ function safeFinite(v: number | null | undefined): number | null {
   return typeof v === 'number' && Number.isFinite(v) ? v : null;
 }
 
+function emptyPostBump(): PostBumpSegmentStats {
+  return {
+    sampleCount: 0,
+    meanMidDrift: null,
+    meanAskShift: null,
+    meanSpreadChange: null,
+    meanDepthChangeUsd: null,
+    quotePulledEligibleCount: 0,
+    quotePulledRate: null,
+  };
+}
+
 function emptyTrackSignals(track: SignalTrack): DashboardTrackSignals {
   return {
     track,
@@ -231,7 +289,14 @@ function emptyTrackSignals(track: SignalTrack): DashboardTrackSignals {
     unfilledResolvedDirectionalCount: 0,
     avgMarkout5s: null,
     avgMarkout5sNet: null,
+    avgMarkout15s: null,
+    avgUnfilledMarkout5s: null,
+    avgUnfilledMarkout15s: null,
+    adverseSelectionGap5s: null,
+    adverseSelectionGap15s: null,
     avgMarkoutBump: null,
+    postBumpSegment: emptyPostBump(),
+    sizingShadows: SHADOW_NOTIONAL_SIZES_USD.map((n) => summarizeSizingShadow([], n, 0.5)),
     equityCurve: [],
     recentSignals: [],
   };
@@ -371,6 +436,24 @@ function buildEmptyPayload(
       verdict: 'NO_DATA',
       calibrationBins: [],
       byTau: [],
+      rollingDrift: {
+        d3: computeRollingDriftWindow({
+          windowDays: 3,
+          anchorUtcDay: null,
+          calRows: [],
+          volRounds: [],
+          useFlat05Target: true,
+        }),
+        d7: computeRollingDriftWindow({
+          windowDays: 7,
+          anchorUtcDay: null,
+          calRows: [],
+          volRounds: [],
+          useFlat05Target: true,
+        }),
+        allTimeVolRatio: null,
+        allTimeVolRounds: 0,
+      },
       killSwitches: buildEmptyKillSwitches(),
     },
     health: {
@@ -388,6 +471,12 @@ function buildEmptyPayload(
       breakerStatus: 'pending',
       breakerLabel: '无数据',
       breakerFlags: [],
+      settlementBasisResidualMeanBps: null,
+      settlementBasisResidualP95Bps: null,
+      settlementBasisResidualCount: 0,
+      settlementBasisResidualSource: 'NONE',
+      settlementBasisResidualStatus: 'pending',
+      capitalOccupancy: computeCapitalOccupancy([], 0),
       logSizeBytes,
       dbSizeBytes,
       specVersion: STRATEGY_SPEC_V2_1.version,
@@ -437,10 +526,31 @@ function buildCalibrationBins(
   return out;
 }
 
+function parseL2AsksJson(raw: string | null): OrderLevel[] | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return null;
+    const levels: OrderLevel[] = [];
+    for (const item of parsed) {
+      if (Array.isArray(item) && item.length >= 2) {
+        const p = Number(item[0]);
+        const q = Number(item[1]);
+        if (Number.isFinite(p) && Number.isFinite(q) && p > 0 && q > 0) {
+          levels.push([p, q]);
+        }
+      }
+    }
+    return levels;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * STRICT READ-ONLY SQLite reader for the dashboard API.
- * Opens SQLite with `{ readOnly: true }`, never mutates DB state, handles missing files/tables
- * cleanly, and closes immediately so DB file rotation / paper restarts never conflict.
+ * Opens SQLite with `{ readOnly: true }`, computes ALL P0/P1 analytics offline without requiring
+ * a paper-process restart, handles missing files/tables cleanly, and closes immediately.
  */
 export function readDashboardSnapshot(options: DashboardReaderOptions): DashboardPayload {
   const nowMs = options.nowMs ?? Date.now();
@@ -479,7 +589,6 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
       );
     };
 
-    // Determine spec & flatPayoutPrimary from latest run record
     let flatPayoutPrimary: number = STRATEGY_SPEC_V2_1.execution.flatPayoutPrimaryDefault;
     let specVersion: string = STRATEGY_SPEC_V2_1.version;
     let specHash: string = computeSpecHash();
@@ -498,7 +607,7 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
       }
     }
 
-    // 1. Live State (Layer 1 & Layer 4)
+    // 1. Live State
     let liveRow: Record<string, unknown> | undefined;
     if (hasTable('live_state')) {
       liveRow = db.prepare(`SELECT * FROM live_state WHERE id = 1`).get() as
@@ -575,32 +684,74 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
       topBar = buildEmptyPayload(nowMs, true, null, dbSizeBytes, logSizeBytes).topBar;
     }
 
-    // 2. Observed days
-    const elapsedDays = hasTable('rounds')
-      ? Number(
-          (
-            db.prepare(`SELECT COUNT(DISTINCT utc_day) AS cnt FROM rounds`).get() as {
-              cnt: number;
-            }
-          ).cnt,
-        )
-      : 0;
+    // 2. Rounds metadata map (for fee rate, lock release time, vol calibration, & settlement basis residual)
+    const roundCols = getColumns('rounds');
+    const roundMetaMap = new Map<
+      string,
+      {
+        utcDay: string;
+        s0: number;
+        endPrice: number | null;
+        endsAtMs: number;
+        resolvedAtMs: number | null;
+        feeRate: number;
+      }
+    >();
+    const roundSettlementResiduals: number[] = [];
+    const observedDaysSet = new Set<string>();
 
-    // 3. Calibration snapshots & Bayesian gamma/alpha + 10-bin calibration curve
+    if (hasTable('rounds')) {
+      const residCol = roundCols.has('settlement_basis_residual_bps')
+        ? 'settlement_basis_residual_bps'
+        : 'NULL AS settlement_basis_residual_bps';
+      const rRows = db
+        .prepare(
+          `SELECT round_id, utc_day, s0, end_price, ends_at_ms, resolved_at_ms, fee_rate_bps, ${residCol}
+           FROM rounds ORDER BY starts_at_ms ASC`,
+        )
+        .all() as Array<Record<string, unknown>>;
+      for (const r of rRows) {
+        const utcDay = String(r.utc_day);
+        observedDaysSet.add(utcDay);
+        roundMetaMap.set(String(r.round_id), {
+          utcDay,
+          s0: Number(r.s0),
+          endPrice: r.end_price === null ? null : Number(r.end_price),
+          endsAtMs: Number(r.ends_at_ms),
+          resolvedAtMs: r.resolved_at_ms === null ? null : Number(r.resolved_at_ms),
+          feeRate: Number(r.fee_rate_bps ?? 200) / 10000,
+        });
+        if (r.settlement_basis_residual_bps !== null) {
+          const v = Number(r.settlement_basis_residual_bps);
+          if (Number.isFinite(v)) roundSettlementResiduals.push(v);
+        }
+      }
+    }
+    const observedDaysSorted = [...observedDaysSet].sort();
+    const elapsedDays = observedDaysSorted.length;
+    const latestUtcDay =
+      observedDaysSorted.length > 0 ? observedDaysSorted[observedDaysSorted.length - 1]! : null;
+
+    // 3. Calibration snapshots + per-round sigma_eff (for vol calibration ratio) + simultaneous oracle residual fallback
     const calRows: ResolvedCalibrationRow[] = [];
+    const sigmaByRound = new Map<string, number[]>();
+    const snapshotOracleResiduals: number[] = [];
+
     if (hasTable('calibration_snapshots')) {
       const rows = db
         .prepare(
           `SELECT round_id, utc_day, target_tau_sec, flat_tier, p_cont_up, m_u_star, q_up,
-                  p_final_up, p_flat_hat, outcome, y_up, y_up_flat05
+                  p_final_up, p_flat_hat, sigma_eff, oracle_price, oracle_ts_ms, captured_at_ms, st,
+                  outcome, y_up, y_up_flat05
            FROM calibration_snapshots
            WHERE outcome IS NOT NULL AND cold_start = 0
            ORDER BY captured_at_ms ASC`,
         )
         .all() as Array<Record<string, unknown>>;
       for (const r of rows) {
+        const rid = String(r.round_id);
         calRows.push({
-          roundId: String(r.round_id),
+          roundId: rid,
           utcDay: String(r.utc_day),
           targetTauSec: Number(r.target_tau_sec),
           flatTier: (r.flat_tier === 'NEAR' ? 'NEAR' : 'FAR') as FlatTier,
@@ -613,7 +764,41 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
           yUp: Number(r.y_up),
           yUpFlat05: Number(r.y_up_flat05),
         });
+        const sigEff = Number(r.sigma_eff);
+        if (Number.isFinite(sigEff) && sigEff > 0) {
+          let arr = sigmaByRound.get(rid);
+          if (!arr) {
+            arr = [];
+            sigmaByRound.set(rid, arr);
+          }
+          arr.push(sigEff);
+        }
+        // Fallback simultaneous oracle print residual when rounds.settlement_basis_residual_bps is absent
+        if (
+          r.oracle_price !== null &&
+          r.oracle_ts_ms !== null &&
+          Math.abs(Number(r.captured_at_ms) - Number(r.oracle_ts_ms)) <= 2000
+        ) {
+          const op = Number(r.oracle_price);
+          const stVal = Number(r.st);
+          if (op > 0 && stVal > 0) {
+            snapshotOracleResiduals.push(Math.log(op / stVal) * 1e4);
+          }
+        }
       }
+    }
+
+    const volRounds: RoundVolInput[] = [];
+    for (const [roundId, sigmas] of sigmaByRound.entries()) {
+      const meta = roundMetaMap.get(roundId);
+      if (!meta || meta.endPrice === null) continue;
+      volRounds.push({
+        roundId,
+        utcDay: meta.utcDay,
+        s0: meta.s0,
+        endPrice: meta.endPrice,
+        meanSigmaEff: mean(sigmas),
+      });
     }
 
     const useFlat05 = flatPayoutPrimary === 0.5;
@@ -624,8 +809,61 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
     });
     const gammaFit = fitBayesianMarketFusion(calRows);
     const calibrationBins = buildCalibrationBins(calRows, useFlat05, 10);
+    const allTimeVol = computeVolatilityCalibrationRatio(volRounds);
 
-    // 4. Trade Signals (Layer 2)
+    const driftAnchor =
+      latestUtcDay ??
+      (calRows.length > 0 ? calRows[calRows.length - 1]!.utcDay : null);
+    const rollingDrift = {
+      d3: computeRollingDriftWindow({
+        windowDays: 3,
+        anchorUtcDay: driftAnchor,
+        calRows,
+        volRounds,
+        useFlat05Target: useFlat05,
+        bootstrapReplicates: Math.min(300, replicates),
+      }),
+      d7: computeRollingDriftWindow({
+        windowDays: 7,
+        anchorUtcDay: driftAnchor,
+        calRows,
+        volRounds,
+        useFlat05Target: useFlat05,
+        bootstrapReplicates: Math.min(300, replicates),
+      }),
+      allTimeVolRatio: allTimeVol.ratio,
+      allTimeVolRounds: allTimeVol.count,
+    };
+
+    // Settlement basis residual stats (Item 3)
+    const residSamples =
+      roundSettlementResiduals.length > 0
+        ? roundSettlementResiduals
+        : snapshotOracleResiduals;
+    const residSource: DashboardHealth['settlementBasisResidualSource'] =
+      roundSettlementResiduals.length > 0
+        ? 'ROUND_SETTLEMENT'
+        : snapshotOracleResiduals.length > 0
+          ? 'ORACLE_SNAPSHOT'
+          : 'NONE';
+    const residMeanBps = residSamples.length > 0 ? mean(residSamples) : null;
+    const residAbsP95Bps =
+      residSamples.length > 0
+        ? quantile(
+            residSamples.map((x) => Math.abs(x)),
+            0.95,
+          )
+        : null;
+    const residStatus: SemanticStatus =
+      residAbsP95Bps === null
+        ? 'pending'
+        : residAbsP95Bps > 5
+          ? 'kill'
+          : residAbsP95Bps > 3
+            ? 'warn'
+            : 'ok';
+
+    // 4. Trade Signals (Layer 2 + Items 1, 2, 5, 6)
     const targetTracks: SignalTrack[] = [
       'PRIMARY_500MS',
       'SHADOW_LAT_800MS',
@@ -643,12 +881,27 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
       side: Side;
       net_edge: number;
       t0_ask: number;
+      t0_depth_usd: number;
+      fill_at_ms: number | null;
       fill_fraction: number | null;
+      filled_shares: number | null;
+      vwap_fill: number | null;
+      cost_fill: number | null;
       fill_skip_reason: string | null;
+      fill_l2_asks_json: string | null;
+      bump_ask: number | null;
       markout_bump: number | null;
+      post_bump_mid_drift: number | null;
+      post_bump_ask_shift: number | null;
+      post_bump_spread_change: number | null;
+      post_bump_depth_change_usd: number | null;
+      markout_5s_mid: number | null;
       markout_5s_gross: number | null;
       markout_5s_net: number | null;
+      markout_15s_mid: number | null;
       markout_15s_gross: number | null;
+      unfilled_markout_5s: number | null;
+      unfilled_markout_15s: number | null;
       outcome: RoundOutcome | null;
       pnl_primary: number | null;
       excluded: number;
@@ -659,17 +912,23 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
     const primaryFilledPnls: number[] = [];
     const primaryM5Gross: number[] = [];
     const primaryM15Gross: number[] = [];
+    const primaryLockIntervals: CapitalLockInterval[] = [];
 
     if (hasTable('trade_signals')) {
       const sigCols = getColumns('trade_signals');
-      const skipCol = sigCols.has('fill_skip_reason') ? 'fill_skip_reason' : 'NULL AS fill_skip_reason';
-      const bumpCol = sigCols.has('markout_bump') ? 'markout_bump' : 'NULL AS markout_bump';
+      const optCol = (name: string) => (sigCols.has(name) ? name : `NULL AS ${name}`);
 
       const allSigs = db
         .prepare(
-          `SELECT signal_id, round_id, track, t0_ms, side, net_edge, t0_ask,
-                  fill_fraction, ${skipCol}, ${bumpCol},
-                  markout_5s_gross, markout_5s_net, markout_15s_gross,
+          `SELECT signal_id, round_id, track, t0_ms, side, net_edge, t0_ask, t0_depth_usd,
+                  fill_at_ms, fill_fraction, filled_shares, vwap_fill, cost_fill,
+                  ${optCol('fill_skip_reason')}, ${optCol('fill_l2_asks_json')},
+                  ${optCol('bump_ask')}, ${optCol('markout_bump')},
+                  ${optCol('post_bump_mid_drift')}, ${optCol('post_bump_ask_shift')},
+                  ${optCol('post_bump_spread_change')}, ${optCol('post_bump_depth_change_usd')},
+                  markout_5s_mid, markout_5s_gross, markout_5s_net,
+                  markout_15s_mid, markout_15s_gross,
+                  ${optCol('unfilled_markout_5s')}, ${optCol('unfilled_markout_15s')},
                   outcome, pnl_primary, excluded, exclusion_reasons_json, resolved
            FROM trade_signals
            WHERE track IN ('PRIMARY_500MS', 'SHADOW_LAT_800MS', 'SHADOW_LAT_0MS', 'SHADOW_EXCLUDED')
@@ -693,12 +952,52 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
         let unfilledDirTotal = 0;
         const m5g: number[] = [];
         const m5n: number[] = [];
+        const m15g: number[] = [];
+        const unfM5: number[] = [];
+        const unfM15: number[] = [];
         const mBump: number[] = [];
+        const pbMid: number[] = [];
+        const pbAsk: number[] = [];
+        const pbSpread: number[] = [];
+        const pbDepth: number[] = [];
+        let quotePulledEligible = 0;
+        let quotePulledCount = 0;
+
+        const sizingInputs: SizingShadowInputTrade[] = [];
 
         for (const r of list) {
           const isResolved = Number(r.resolved) === 1;
           const ff = r.fill_fraction === null ? null : Number(r.fill_fraction);
           const pnl = r.pnl_primary === null ? null : Number(r.pnl_primary);
+          const rMeta = roundMetaMap.get(String(r.round_id));
+
+          // Item 6: 150ms -> 500ms cancel / spread drift metrics
+          if (r.post_bump_mid_drift !== null) pbMid.push(Number(r.post_bump_mid_drift));
+          if (r.post_bump_ask_shift !== null) pbAsk.push(Number(r.post_bump_ask_shift));
+          if (r.post_bump_spread_change !== null) pbSpread.push(Number(r.post_bump_spread_change));
+          if (r.post_bump_depth_change_usd !== null) {
+            pbDepth.push(Number(r.post_bump_depth_change_usd));
+          }
+          if (r.bump_ask !== null && Number(r.bump_ask) <= Number(r.t0_ask) + 1e-12 && ff !== null) {
+            quotePulledEligible++;
+            if (ff === 0) quotePulledCount++;
+          }
+
+          // Item 1: Sizing shadow input for resolved signals
+          if (isResolved && r.outcome !== null) {
+            sizingInputs.push({
+              signalId: String(r.signal_id),
+              side: r.side,
+              t0Ask: Number(r.t0_ask),
+              t0DepthUsd: Number(r.t0_depth_usd),
+              feeRate: rMeta?.feeRate ?? STRATEGY_SPEC_V2_1.trigger.defaultFeeRate,
+              fillFractionQ1: ff,
+              vwapFillQ1: r.vwap_fill === null ? null : Number(r.vwap_fill),
+              costFillQ1: r.cost_fill === null ? null : Number(r.cost_fill),
+              asksAtFill: parseL2AsksJson(r.fill_l2_asks_json),
+              outcome: r.outcome,
+            });
+          }
 
           if (!isResolved && ff === null && r.fill_skip_reason === null) {
             res.pendingCount++;
@@ -708,11 +1007,30 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
             res.filledCount++;
             if (r.markout_5s_gross !== null) m5g.push(Number(r.markout_5s_gross));
             if (r.markout_5s_net !== null) m5n.push(Number(r.markout_5s_net));
-            if (track === 'PRIMARY_500MS' && isResolved) {
-              if (pnl !== null) primaryFilledPnls.push(pnl);
-              if (r.markout_5s_gross !== null) primaryM5Gross.push(Number(r.markout_5s_gross));
-              if (r.markout_15s_gross !== null) primaryM15Gross.push(Number(r.markout_15s_gross));
+            if (r.markout_15s_gross !== null) m15g.push(Number(r.markout_15s_gross));
+
+            if (track === 'PRIMARY_500MS') {
+              // Item 5: Capital lock interval for primary filled trade
+              const fillMs = r.fill_at_ms !== null ? Number(r.fill_at_ms) : Number(r.t0_ms) + 500;
+              const releaseMs =
+                rMeta?.resolvedAtMs ?? rMeta?.endsAtMs ?? nowMs;
+              const lockedCap =
+                (r.filled_shares !== null ? Number(r.filled_shares) : ff) *
+                (r.cost_fill !== null ? Number(r.cost_fill) : Number(r.t0_ask));
+              primaryLockIntervals.push({
+                fillAtMs: fillMs,
+                releaseAtMs: releaseMs,
+                capitalUsd: Math.max(0, lockedCap),
+                resolved: isResolved && rMeta?.resolvedAtMs !== null && rMeta?.resolvedAtMs !== undefined,
+              });
+
+              if (isResolved) {
+                if (pnl !== null) primaryFilledPnls.push(pnl);
+                if (r.markout_5s_gross !== null) primaryM5Gross.push(Number(r.markout_5s_gross));
+                if (r.markout_15s_gross !== null) primaryM15Gross.push(Number(r.markout_15s_gross));
+              }
             }
+
             if (isResolved && pnl !== null && r.outcome !== null) {
               cumPnl += pnl;
               if (r.outcome === 'FLAT') res.flatCount++;
@@ -730,6 +1048,22 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
             }
           } else {
             res.unfilledCount++;
+            // Item 2: Read-only counterfactual markout on unfilled orders (works on pre-restart DBs!)
+            const u5 =
+              r.unfilled_markout_5s !== null
+                ? Number(r.unfilled_markout_5s)
+                : r.markout_5s_mid !== null
+                  ? Number(r.markout_5s_mid) - Number(r.t0_ask)
+                  : null;
+            const u15 =
+              r.unfilled_markout_15s !== null
+                ? Number(r.unfilled_markout_15s)
+                : r.markout_15s_mid !== null
+                  ? Number(r.markout_15s_mid) - Number(r.t0_ask)
+                  : null;
+            if (u5 !== null) unfM5.push(u5);
+            if (u15 !== null) unfM15.push(u15);
+
             if (isResolved && (r.outcome === 'UP' || r.outcome === 'DOWN')) {
               unfilledDirTotal++;
               if (r.outcome === r.side) unfilledDirCorrect++;
@@ -750,9 +1084,34 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
           unfilledDirTotal > 0 ? unfilledDirCorrect / unfilledDirTotal : null;
         res.avgMarkout5s = m5g.length > 0 ? mean(m5g) : null;
         res.avgMarkout5sNet = m5n.length > 0 ? mean(m5n) : null;
+        res.avgMarkout15s = m15g.length > 0 ? mean(m15g) : null;
+        res.avgUnfilledMarkout5s = unfM5.length > 0 ? mean(unfM5) : null;
+        res.avgUnfilledMarkout15s = unfM15.length > 0 ? mean(unfM15) : null;
+        res.adverseSelectionGap5s =
+          res.avgMarkout5s !== null && res.avgUnfilledMarkout5s !== null
+            ? res.avgMarkout5s - res.avgUnfilledMarkout5s
+            : null;
+        res.adverseSelectionGap15s =
+          res.avgMarkout15s !== null && res.avgUnfilledMarkout15s !== null
+            ? res.avgMarkout15s - res.avgUnfilledMarkout15s
+            : null;
         res.avgMarkoutBump = mBump.length > 0 ? mean(mBump) : null;
 
-        // Latest 50 signals (descending by time)
+        res.postBumpSegment = {
+          sampleCount: Math.max(pbMid.length, pbAsk.length, pbSpread.length),
+          meanMidDrift: pbMid.length > 0 ? mean(pbMid) : null,
+          meanAskShift: pbAsk.length > 0 ? mean(pbAsk) : null,
+          meanSpreadChange: pbSpread.length > 0 ? mean(pbSpread) : null,
+          meanDepthChangeUsd: pbDepth.length > 0 ? mean(pbDepth) : null,
+          quotePulledEligibleCount: quotePulledEligible,
+          quotePulledRate:
+            quotePulledEligible > 0 ? quotePulledCount / quotePulledEligible : null,
+        };
+
+        res.sizingShadows = SHADOW_NOTIONAL_SIZES_USD.map((notionalUsd) =>
+          summarizeSizingShadow(sizingInputs, notionalUsd, flatPayoutPrimary),
+        );
+
         const recent = list.slice(-50).reverse();
         res.recentSignals = recent.map((r) => {
           const ff = r.fill_fraction === null ? null : Number(r.fill_fraction);
@@ -772,6 +1131,23 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
             reasons = [];
           }
 
+          const unfilledM5 =
+            ff === 0
+              ? r.unfilled_markout_5s !== null
+                ? Number(r.unfilled_markout_5s)
+                : r.markout_5s_mid !== null
+                  ? Number(r.markout_5s_mid) - Number(r.t0_ask)
+                  : null
+              : null;
+          const unfilledM15 =
+            ff === 0
+              ? r.unfilled_markout_15s !== null
+                ? Number(r.unfilled_markout_15s)
+                : r.markout_15s_mid !== null
+                  ? Number(r.markout_15s_mid) - Number(r.t0_ask)
+                  : null
+              : null;
+
           return {
             signalId: String(r.signal_id),
             t0Ms: Number(r.t0_ms),
@@ -784,6 +1160,8 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
             fillStatus,
             pnl: r.pnl_primary === null ? null : Number(r.pnl_primary),
             markout5s: r.markout_5s_gross === null ? null : Number(r.markout_5s_gross),
+            unfilledMarkout5s: unfilledM5,
+            unfilledMarkout15s: unfilledM15,
             markoutBump: r.markout_bump === null ? null : Number(r.markout_bump),
             outcome: r.outcome,
             excluded: Number(r.excluded) === 1,
@@ -794,6 +1172,8 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
         signalsByTrack[track] = res;
       }
     }
+
+    const capitalOccupancy = computeCapitalOccupancy(primaryLockIntervals, elapsedDays);
 
     // 5. Sync Telemetry
     const syncSamples: number[] = [];
@@ -806,7 +1186,7 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
           const arr = JSON.parse(r.samples_ms_json) as number[];
           for (let i = 0; i < arr.length; i++) syncSamples.push(arr[i]!);
         } catch {
-          // ignore malformed
+          // ignore
         }
       }
     }
@@ -821,7 +1201,7 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
     const syncP95Ms = syncSamples.length > 0 ? quantile(syncSamples, 0.95) : null;
     const syncP99Ms = syncSamples.length > 0 ? quantile(syncSamples, 0.99) : null;
 
-    // 6. Kill switches with 3-level semantic status (ok / warn / kill / pending)
+    // 6. Kill switches (6 rules)
     const kCfg = STRATEGY_SPEC_V2_1.decisionGates.kill;
     const primaryTrack = signalsByTrack.PRIMARY_500MS!;
     const primaryEvBoot = bootstrapMean(
@@ -1022,7 +1402,6 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
             ? 'warn'
             : 'ok';
 
-    // Breaker health summary
     const hardBreakers = breakerFlags.filter(
       (f) => f === 'BASIS_DEVIATION_BREAKER' || f === 'PERP_SPOT_SPREAD_BREAKER',
     );
@@ -1080,6 +1459,7 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
           marketLogLoss: t.marketLogLoss,
           deltaLogLoss: t.deltaLogLoss,
         })),
+        rollingDrift,
         killSwitches,
       },
       health: {
@@ -1097,6 +1477,12 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
         breakerStatus,
         breakerLabel,
         breakerFlags,
+        settlementBasisResidualMeanBps: residMeanBps,
+        settlementBasisResidualP95Bps: residAbsP95Bps,
+        settlementBasisResidualCount: residSamples.length,
+        settlementBasisResidualSource: residSource,
+        settlementBasisResidualStatus: residStatus,
+        capitalOccupancy,
         logSizeBytes,
         dbSizeBytes,
         specVersion,
@@ -1115,7 +1501,7 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
     try {
       db?.close();
     } catch {
-      // ignore close errors
+      // ignore
     }
   }
 }

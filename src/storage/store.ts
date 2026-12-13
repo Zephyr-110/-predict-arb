@@ -139,12 +139,23 @@ export interface FillUpdate {
   costFill: number | null;
   costFillByLevel: number | null;
   fillSkipReason?: string | null;
+  fillL2AsksJson?: string | null;
+  fillMid?: number | null;
+  fillAsk?: number | null;
+  fillSpread?: number | null;
+  fillAskDepthUsd?: number | null;
+  postBumpMidDrift?: number | null;
+  postBumpAskShift?: number | null;
+  postBumpSpreadChange?: number | null;
+  postBumpDepthChangeUsd?: number | null;
 }
 
 export interface BumpMarkoutUpdate {
   signalId: string;
   bumpMid: number | null;
   bumpAsk: number | null;
+  bumpSpread?: number | null;
+  bumpAskDepthUsd?: number | null;
   markoutBump: number | null;
 }
 
@@ -154,6 +165,7 @@ export interface MarkoutUpdate {
   markoutMid: number | null;
   markoutGross: number | null;
   markoutNet: number | null;
+  unfilledMarkout?: number | null;
 }
 
 export interface DailyParamsRecord {
@@ -587,14 +599,30 @@ export class StrategyStore {
       }
     };
 
-    ensureColumns('rounds', [['is_removal_locked', 'INTEGER']]);
+    ensureColumns('rounds', [
+      ['is_removal_locked', 'INTEGER'],
+      ['settlement_basis_residual_bps', 'REAL'],
+    ]);
     ensureColumns('trade_signals', [
       ['boundary_basis_warn', 'INTEGER NOT NULL DEFAULT 0'],
       ['bump_delay_ms', 'REAL NOT NULL DEFAULT 0'],
       ['fill_skip_reason', 'TEXT'],
+      ['fill_l2_asks_json', 'TEXT'],
       ['bump_mid', 'REAL'],
       ['bump_ask', 'REAL'],
+      ['bump_spread', 'REAL'],
+      ['bump_ask_depth_usd', 'REAL'],
       ['markout_bump', 'REAL'],
+      ['fill_mid', 'REAL'],
+      ['fill_ask', 'REAL'],
+      ['fill_spread', 'REAL'],
+      ['fill_ask_depth_usd', 'REAL'],
+      ['post_bump_mid_drift', 'REAL'],
+      ['post_bump_ask_shift', 'REAL'],
+      ['post_bump_spread_change', 'REAL'],
+      ['post_bump_depth_change_usd', 'REAL'],
+      ['unfilled_markout_5s', 'REAL'],
+      ['unfilled_markout_15s', 'REAL'],
     ]);
     ensureColumns('sync_telemetry', [
       ['predict_transit_lag_ms', 'REAL'],
@@ -666,25 +694,27 @@ export class StrategyStore {
     this.stmtUpdateFill = this.db.prepare(`
       UPDATE trade_signals
       SET fill_at_ms = ?, fill_fraction = ?, filled_shares = ?, fill_skip_reason = ?,
-          vwap_fill = ?, cost_fill = ?, cost_fill_by_level = ?
+          vwap_fill = ?, cost_fill = ?, cost_fill_by_level = ?,
+          fill_l2_asks_json = ?, fill_mid = ?, fill_ask = ?, fill_spread = ?, fill_ask_depth_usd = ?,
+          post_bump_mid_drift = ?, post_bump_ask_shift = ?, post_bump_spread_change = ?, post_bump_depth_change_usd = ?
       WHERE signal_id = ?
     `);
 
     this.stmtUpdateBump = this.db.prepare(`
       UPDATE trade_signals
-      SET bump_mid = ?, bump_ask = ?, markout_bump = ?
+      SET bump_mid = ?, bump_ask = ?, bump_spread = ?, bump_ask_depth_usd = ?, markout_bump = ?
       WHERE signal_id = ?
     `);
 
     this.stmtUpdateMarkout5 = this.db.prepare(`
       UPDATE trade_signals
-      SET markout_5s_mid = ?, markout_5s_gross = ?, markout_5s_net = ?
+      SET markout_5s_mid = ?, markout_5s_gross = ?, markout_5s_net = ?, unfilled_markout_5s = ?
       WHERE signal_id = ?
     `);
 
     this.stmtUpdateMarkout15 = this.db.prepare(`
       UPDATE trade_signals
-      SET markout_15s_mid = ?, markout_15s_gross = ?, markout_15s_net = ?
+      SET markout_15s_mid = ?, markout_15s_gross = ?, markout_15s_net = ?, unfilled_markout_15s = ?
       WHERE signal_id = ?
     `);
 
@@ -933,17 +963,39 @@ export class StrategyStore {
       fill.vwapFill,
       fill.costFill,
       fill.costFillByLevel,
+      fill.fillL2AsksJson ?? null,
+      fill.fillMid ?? null,
+      fill.fillAsk ?? null,
+      fill.fillSpread ?? null,
+      fill.fillAskDepthUsd ?? null,
+      fill.postBumpMidDrift ?? null,
+      fill.postBumpAskShift ?? null,
+      fill.postBumpSpreadChange ?? null,
+      fill.postBumpDepthChangeUsd ?? null,
       fill.signalId,
     );
   }
 
   public updateTradeBump(bump: BumpMarkoutUpdate): void {
-    this.stmtUpdateBump.run(bump.bumpMid, bump.bumpAsk, bump.markoutBump, bump.signalId);
+    this.stmtUpdateBump.run(
+      bump.bumpMid,
+      bump.bumpAsk,
+      bump.bumpSpread ?? null,
+      bump.bumpAskDepthUsd ?? null,
+      bump.markoutBump,
+      bump.signalId,
+    );
   }
 
   public updateTradeMarkout(markout: MarkoutUpdate): void {
     const stmt = markout.horizonSec === 5 ? this.stmtUpdateMarkout5 : this.stmtUpdateMarkout15;
-    stmt.run(markout.markoutMid, markout.markoutGross, markout.markoutNet, markout.signalId);
+    stmt.run(
+      markout.markoutMid,
+      markout.markoutGross,
+      markout.markoutNet,
+      markout.unfilledMarkout ?? null,
+      markout.signalId,
+    );
   }
 
   /**
@@ -1005,6 +1057,7 @@ export class StrategyStore {
     endPrice: number,
     outcome: RoundOutcome,
     resolvedAtMs: number,
+    settlementBasisResidualBps: number | null = null,
   ): void {
     const yUp = computeSettlementPayout(outcome, 'UP', 0);
     const yDn = computeSettlementPayout(outcome, 'DOWN', 0);
@@ -1015,9 +1068,9 @@ export class StrategyStore {
     try {
       this.db
         .prepare(
-          `UPDATE rounds SET end_price = ?, outcome = ?, resolved_at_ms = ? WHERE round_id = ?`,
+          `UPDATE rounds SET end_price = ?, outcome = ?, resolved_at_ms = ?, settlement_basis_residual_bps = ? WHERE round_id = ?`,
         )
-        .run(endPrice, outcome, resolvedAtMs, roundId);
+        .run(endPrice, outcome, resolvedAtMs, settlementBasisResidualBps, roundId);
 
       this.db
         .prepare(

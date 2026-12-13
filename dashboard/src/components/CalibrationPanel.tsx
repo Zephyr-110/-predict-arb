@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useAnimatedNumber } from '../hooks/useAnimatedNumber.ts';
-import type { DashboardCalibration, SemanticStatus } from '../types.ts';
+import type { DashboardCalibration, RollingDriftWindow, SemanticStatus } from '../types.ts';
 import { fmtNum, fmtPct } from '../utils/format.ts';
 import { CalibrationChart } from './CalibrationChart.tsx';
 import { SegmentedControl } from './SegmentedControl.tsx';
@@ -21,14 +21,83 @@ const VERDICT_META: Record<
 
 const VIEW_OPTIONS = [
   { value: 'curve' as const, label: '校准曲线' },
+  { value: 'drift' as const, label: '滚动漂移' },
   { value: 'tau' as const, label: '分 τ 拆解' },
 ];
 
+function volRatioStatus(ratio: number | null, rounds: number): SemanticStatus {
+  if (ratio === null || rounds < 5) return 'pending';
+  if (ratio < 0.5 || ratio > 2.0) return 'kill';
+  if (ratio < 0.7 || ratio > 1.4) return 'warn';
+  return 'ok';
+}
+
+function renderDriftCard(w: RollingDriftWindow) {
+  const vStat = volRatioStatus(w.volCalibrationRatio, w.volRoundsCount);
+  const gStat: SemanticStatus =
+    w.gamma === null
+      ? 'pending'
+      : w.gammaProbGt010 !== null && w.gammaProbGt010 < 0.1
+        ? 'kill'
+        : w.gamma < 0.15
+          ? 'warn'
+          : 'ok';
+  const llStat: SemanticStatus =
+    w.deltaLogLoss === null
+      ? 'pending'
+      : w.deltaLogLossCiLow !== null && w.deltaLogLossCiLow > 0
+        ? 'kill'
+        : w.deltaLogLoss > 0
+          ? 'warn'
+          : 'ok';
+
+  return (
+    <div key={w.windowDays} className="kpi-card">
+      <div className="kill-head">
+        <span className="kill-name">近 {w.windowDays} 天滚动</span>
+        <span className="metric-sub mono">
+          {w.daysCovered}d · {w.roundCount}轮
+        </span>
+      </div>
+      <div className="micro-rows mono">
+        <div className="micro-row">
+          <span className="dim">
+            <span className={`dot is-${llStat}`} /> 滚动 ΔLL
+          </span>
+          <span>
+            {w.deltaLogLoss !== null
+              ? `${w.deltaLogLoss > 0 ? '+' : ''}${w.deltaLogLoss.toFixed(5)}`
+              : '—'}
+          </span>
+        </div>
+        <div className="micro-row">
+          <span className="dim">
+            <span className={`dot is-${gStat}`} /> 滚动 γ
+          </span>
+          <span>
+            {w.gamma !== null ? `${w.gamma.toFixed(3)} ± ${fmtNum(w.gammaSe, 3)}` : '—'}
+          </span>
+        </div>
+        <div className="micro-row">
+          <span className="dim">
+            <span className={`dot is-${vStat}`} /> 波动率比 (理想1.0)
+          </span>
+          <span>
+            {w.volCalibrationRatio !== null ? w.volCalibrationRatio.toFixed(2) : '—'}{' '}
+            <span className="dim">(n={w.volRoundsCount})</span>
+          </span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function CalibrationPanel({ calibration }: CalibrationPanelProps) {
-  const [viewMode, setViewMode] = useState<'curve' | 'tau'>('curve');
+  const [viewMode, setViewMode] = useState<'curve' | 'drift' | 'tau'>('curve');
   const animGamma = useAnimatedNumber(calibration.gamma, 360);
   const animAlpha = useAnimatedNumber(calibration.alpha, 360);
   const verdictMeta = VERDICT_META[calibration.verdict];
+  const drift = calibration.rollingDrift;
 
   return (
     <section className="panel surface">
@@ -37,7 +106,7 @@ export function CalibrationPanel({ calibration }: CalibrationPanelProps) {
           <h2 className="panel-title">校准账</h2>
           <p className="panel-desc">
             {calibration.roundCount > 0
-              ? `${calibration.elapsedDays} 天 · ${calibration.roundCount} 轮 (${calibration.snapshotCount} 快照) · 平盘 Y=${calibration.flatPayoutPrimary}`
+              ? `${calibration.elapsedDays} 天 · ${calibration.roundCount} 轮 · 平盘 Y=${calibration.flatPayoutPrimary} · 7d 波动率比 ${fmtNum(drift.d7.volCalibrationRatio, 2)}`
               : '等待轮次结算生成无条件 5 快照校准统计'}
           </p>
         </div>
@@ -100,11 +169,15 @@ export function CalibrationPanel({ calibration }: CalibrationPanelProps) {
         </div>
       </div>
 
-      {/* Calibration Curve / Per-tau toggle */}
+      {/* Calibration Curve / Rolling Drift / Per-tau toggle */}
       <div className="cal-chart-block">
         <div className="table-block-head">
           <span className="chart-title">
-            {viewMode === 'curve' ? '概率分箱校准曲线' : '分 τ LogLoss 对比'}
+            {viewMode === 'curve'
+              ? '概率分箱校准曲线'
+              : viewMode === 'drift'
+                ? '近 3天 / 7天 滚动漂移监控'
+                : '分 τ LogLoss 对比'}
           </span>
           <SegmentedControl
             options={VIEW_OPTIONS}
@@ -114,11 +187,31 @@ export function CalibrationPanel({ calibration }: CalibrationPanelProps) {
           />
         </div>
         <div key={viewMode} className="panel-body-fade">
-          <CalibrationChart
-            bins={calibration.calibrationBins}
-            byTau={calibration.byTau}
-            viewMode={viewMode}
-          />
+          {viewMode === 'drift' ? (
+            drift.d3.roundCount === 0 && drift.d7.roundCount === 0 ? (
+              <div className="chart-empty">
+                <span>暂无已结算轮次，无法计算 3天/7天 滚动 ΔLL、γ 与波动率校准比</span>
+              </div>
+            ) : (
+              <div className="drift-wrap">
+                <div className="micro-split-grid">
+                  {renderDriftCard(drift.d3)}
+                  {renderDriftCard(drift.d7)}
+                </div>
+                <div className="drift-foot mono">
+                  全周期波动率校准比 [r_5m² / (σ_eff²×5)]：
+                  <strong>{fmtNum(drift.allTimeVolRatio, 2)}</strong>（理想 1.00，样本 n=
+                  {drift.allTimeVolRounds} 轮）
+                </div>
+              </div>
+            )
+          ) : (
+            <CalibrationChart
+              bins={calibration.calibrationBins}
+              byTau={calibration.byTau}
+              viewMode={viewMode}
+            />
+          )}
         </div>
       </div>
 

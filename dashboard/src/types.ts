@@ -60,10 +60,42 @@ export interface RecentSignalItem {
   fillStatus: 'FILLED' | 'PARTIAL' | 'UNFILLED' | 'MISSING_BOOK' | 'PENDING';
   pnl: number | null;
   markout5s: number | null;
+  unfilledMarkout5s: number | null;
+  unfilledMarkout15s: number | null;
   markoutBump: number | null;
   outcome: RoundOutcome | null;
   excluded: boolean;
   exclusionReasons: string[];
+}
+
+export interface PostBumpSegmentStats {
+  sampleCount: number;
+  meanMidDrift: number | null;
+  meanAskShift: number | null;
+  meanSpreadChange: number | null;
+  meanDepthChangeUsd: number | null;
+  quotePulledEligibleCount: number;
+  quotePulledRate: number | null;
+}
+
+export interface SizingShadowSummary {
+  notionalUsd: number;
+  sampleSignals: number;
+  exactL2Count: number;
+  topBookEstimateCount: number;
+  validBookCount: number;
+  filledCount: number;
+  avgFillFraction: number | null;
+  avgVwapFill: number | null;
+  totalPnlUsdGas0: number;
+  totalPnlUsdGas005: number;
+  evUsdPerFilledGas0: number | null;
+  evUsdPerFilledGas005: number | null;
+  evPerShareGas0: number | null;
+  evPerShareGas005: number | null;
+  roiPctGas0: number | null;
+  roiPctGas005: number | null;
+  redeemCount: number;
 }
 
 export interface DashboardTrackSignals {
@@ -82,7 +114,14 @@ export interface DashboardTrackSignals {
   unfilledResolvedDirectionalCount: number;
   avgMarkout5s: number | null;
   avgMarkout5sNet: number | null;
+  avgMarkout15s: number | null;
+  avgUnfilledMarkout5s: number | null;
+  avgUnfilledMarkout15s: number | null;
+  adverseSelectionGap5s: number | null;
+  adverseSelectionGap15s: number | null;
   avgMarkoutBump: number | null;
+  postBumpSegment: PostBumpSegmentStats;
+  sizingShadows: SizingShadowSummary[];
   equityCurve: EquityPoint[];
   recentSignals: RecentSignalItem[];
 }
@@ -96,6 +135,20 @@ export interface CalibrationBin {
   meanModelProb: number;
   meanMarketProb: number;
   empiricalFreq: number;
+}
+
+export interface RollingDriftWindow {
+  windowDays: number;
+  daysCovered: number;
+  roundCount: number;
+  deltaLogLoss: number | null;
+  deltaLogLossCiLow: number | null;
+  deltaLogLossCiHigh: number | null;
+  gamma: number | null;
+  gammaSe: number | null;
+  gammaProbGt010: number | null;
+  volCalibrationRatio: number | null;
+  volRoundsCount: number;
 }
 
 export interface DashboardKillSwitch {
@@ -137,7 +190,26 @@ export interface DashboardCalibration {
     marketLogLoss: number;
     deltaLogLoss: number;
   }>;
+  rollingDrift: {
+    d3: RollingDriftWindow;
+    d7: RollingDriftWindow;
+    allTimeVolRatio: number | null;
+    allTimeVolRounds: number;
+  };
   killSwitches: DashboardKillSwitch[];
+}
+
+export interface CapitalOccupancyStats {
+  filledTrades: number;
+  resolvedLockSamples: number;
+  meanLockSec: number | null;
+  p95LockSec: number | null;
+  peakConcurrentPositions: number;
+  peakConcurrentUsdQ1: number;
+  peakConcurrentUsdAt25: number;
+  peakConcurrentUsdAt50: number;
+  theoreticalMaxDailyTurnover: number | null;
+  observedDailyFills: number | null;
 }
 
 export interface DashboardHealth {
@@ -155,6 +227,12 @@ export interface DashboardHealth {
   breakerStatus: SemanticStatus;
   breakerLabel: string;
   breakerFlags: string[];
+  settlementBasisResidualMeanBps: number | null;
+  settlementBasisResidualP95Bps: number | null;
+  settlementBasisResidualCount: number;
+  settlementBasisResidualSource: 'ROUND_SETTLEMENT' | 'ORACLE_SNAPSHOT' | 'NONE';
+  settlementBasisResidualStatus: SemanticStatus;
+  capitalOccupancy: CapitalOccupancyStats;
   logSizeBytes: number;
   dbSizeBytes: number;
   specVersion: string;

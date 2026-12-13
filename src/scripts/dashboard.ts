@@ -14,7 +14,7 @@ function main(): void {
   const dbPath = getArg('--db=') ?? cfg.dbPath;
   const jsonlDir = getArg('--jsonl=') ?? cfg.jsonlDir;
   const host = getArg('--host=') ?? process.env.DASHBOARD_HOST ?? '127.0.0.1';
-  const port = Number(getArg('--port=') ?? process.env.DASHBOARD_PORT ?? '8787');
+  const port = Number(getArg('--port=') ?? process.env.DASHBOARD_PORT ?? '8788');
   const staticDir = getArg('--static=') ?? resolve(process.cwd(), 'dashboard/dist');
 
   const server = createDashboardServer({
