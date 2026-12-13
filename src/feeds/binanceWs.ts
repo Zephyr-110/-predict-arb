@@ -194,15 +194,15 @@ export class BinanceDualFeed extends EventEmitter<BinanceFeedEvents> {
     const nowMs = this.now();
 
     if (this.spotWs !== null && this.spotReconnectTimer === null) {
-      const refMs = this.lastSpotBookTickerRecvMs ?? this.spotConnectStartMs ?? nowMs;
-      if (nowMs - refMs > this.stallTimeoutMs) {
+      const refMs = Math.max(this.lastSpotBookTickerRecvMs ?? 0, this.spotConnectStartMs ?? 0);
+      if (refMs > 0 && nowMs - refMs > this.stallTimeoutMs) {
         this.forceReconnectStream('spot', 'watchdog');
       }
     }
 
     if (this.perpWs !== null && this.perpReconnectTimer === null) {
-      const refMs = this.lastPerpRecvMs ?? this.perpConnectStartMs ?? nowMs;
-      if (nowMs - refMs > this.stallTimeoutMs) {
+      const refMs = Math.max(this.lastPerpRecvMs ?? 0, this.perpConnectStartMs ?? 0);
+      if (refMs > 0 && nowMs - refMs > this.stallTimeoutMs) {
         this.forceReconnectStream('perp', 'watchdog');
       }
     }

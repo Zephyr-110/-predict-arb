@@ -12,7 +12,7 @@ import { TriggerEngine } from '../src/engine/trigger.ts';
 import { BinanceDualFeed, type WsLike } from '../src/feeds/binanceWs.ts';
 import { normalizeMarket } from '../src/feeds/predictRest.ts';
 import { PredictWsClient } from '../src/feeds/predictWs.ts';
-import { normalizeYesOrderbook } from '../src/math/orderbook.ts';
+import { normalizeSeparateOrderbooks, normalizeYesOrderbook } from '../src/math/orderbook.ts';
 import { computeFullProbabilities, createPriorFusionParams } from '../src/math/probability.ts';
 import { StrategyStore } from '../src/storage/store.ts';
 
@@ -687,6 +687,276 @@ describe('P0 + P1 + P2 Pre-Launch Regression Suite', () => {
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  // === Post-review (c690ea0) Regression Tests ===
+  it('Post-review #1: BinanceDualFeed watchdog uses Math.max(lastRecv, connectStart) so newly reconnected socket without messages yet does NOT immediately reconnect again (spot & perp)', async () => {
+    const sockets: FakeSocket[] = [];
+    let fakeNow = 5_000_000;
+
+    const feed = new BinanceDualFeed(
+      {
+        targetSymbol: 'BTCUSDT',
+        binanceSpotWsUrl: 'wss://stream.binance.com:9443/stream',
+        binancePerpWsUrl: 'wss://fstream.binance.com/ws',
+      },
+      {
+        includeAggTrade: false,
+        stallTimeoutMs: 15_000,
+        watchdogIntervalMs: 60_000,
+        reconnectBaseMs: 10,
+        now: () => fakeNow,
+        wsFactory: () => {
+          const s = new FakeSocket();
+          sockets.push(s);
+          return s;
+        },
+      },
+    );
+
+    let spotReconnects = 0;
+    let perpReconnects = 0;
+    feed.on('reconnect', ({ stream }) => {
+      if (stream === 'spot') spotReconnects++;
+      if (stream === 'perp') perpReconnects++;
+    });
+
+    feed.connect();
+    const spotSock1 = sockets[0]!;
+    const perpSock1 = sockets[1]!;
+    spotSock1.emit('open');
+    perpSock1.emit('open');
+
+    // Step 1: Both streams receive valid messages at fakeNow
+    spotSock1.emit('message', {
+      data: JSON.stringify({
+        stream: 'btcusdt@bookTicker',
+        data: { b: '95000.0', a: '95001.0' },
+      }),
+    });
+    perpSock1.emit('message', {
+      data: JSON.stringify({ b: '95000.5', a: '95001.5' }),
+    });
+    assert.equal(feed.lastSpotBookTickerRecvMs, fakeNow);
+    assert.equal(feed.lastPerpRecvMs, fakeNow);
+
+    // Step 2: Go silent for 16s -> watchdog closes both & reconnects once each
+    fakeNow += 16_000;
+    feed.checkWatchdog();
+    await new Promise((r) => setTimeout(r, 35));
+
+    assert.equal(spotReconnects, 1);
+    assert.equal(perpReconnects, 1);
+    assert.equal(sockets.length, 4);
+
+    // New sockets open at fakeNow WITHOUT receiving any messages yet
+    const spotSock2 = sockets[2]!;
+    const perpSock2 = sockets[3]!;
+    spotSock2.emit('open');
+    perpSock2.emit('open');
+
+    // Step 3: Check watchdog immediately AND 5s later (still < 15s since connectStart!)
+    // MUST NOT reconnect again even though old lastSpotBookTickerRecvMs/lastPerpRecvMs is 21s old!
+    feed.checkWatchdog();
+    fakeNow += 5_000;
+    feed.checkWatchdog();
+    await new Promise((r) => setTimeout(r, 25));
+
+    assert.equal(spotReconnects, 1, 'new spot socket without messages yet must NOT re-trigger watchdog');
+    assert.equal(perpReconnects, 1, 'new perp socket without messages yet must NOT re-trigger watchdog');
+    assert.equal(sockets.length, 4);
+
+    // Step 4: Only after 16s of silence on the NEW socket should watchdog fire again
+    fakeNow += 11_000;
+    feed.checkWatchdog();
+    await new Promise((r) => setTimeout(r, 35));
+    assert.equal(spotReconnects, 2);
+    assert.equal(perpReconnects, 2);
+
+    feed.close();
+  });
+
+  it('Post-review #2: REST orderbook backfill compares version first and discards stale snapshot when WS already delivered a newer book', () => {
+    const store = new StrategyStore(':memory:');
+    try {
+      const engine = new PaperTradingEngine(store);
+      const wsBookV20 = normalizeYesOrderbook({
+        marketId: 'm_rest',
+        version: 20,
+        updateTimestampMs: 2_000_000_000_000,
+        localRecvMs: 2_000_000_000_050,
+        asks: [[0.55, 100]],
+        bids: [[0.53, 100]],
+      });
+      engine.onOrderbook(wsBookV20);
+
+      // Lower-version REST response arrives late -> MUST discard
+      const staleRestV19 = normalizeYesOrderbook({
+        marketId: 'm_rest',
+        version: 19,
+        updateTimestampMs: 1_999_999_999_000,
+        localRecvMs: 2_000_000_000_100,
+        asks: [[0.60, 100]],
+        bids: [[0.58, 100]],
+      });
+      assert.equal(engine.onRestOrderbook(staleRestV19), false);
+      assert.equal(engine.bookBuffer.getLatest('m_rest')?.version, 20);
+      assert.equal(engine.bookBuffer.getLatest('m_rest')?.up.bestAsk, 0.55);
+
+      // Same-version REST response with older/equal timestamp -> MUST discard
+      const sameVersionOlder = normalizeYesOrderbook({
+        marketId: 'm_rest',
+        version: 20,
+        updateTimestampMs: 2_000_000_000_000,
+        localRecvMs: 2_000_000_000_120,
+        asks: [[0.61, 100]],
+        bids: [[0.59, 100]],
+      });
+      assert.equal(engine.onRestOrderbook(sameVersionOlder), false);
+      assert.equal(engine.bookBuffer.getLatest('m_rest')?.up.bestAsk, 0.55);
+
+      // Newer-version REST response -> accepted
+      const newerRestV21 = normalizeYesOrderbook({
+        marketId: 'm_rest',
+        version: 21,
+        updateTimestampMs: 2_000_000_000_200,
+        localRecvMs: 2_000_000_000_220,
+        asks: [[0.54, 100]],
+        bids: [[0.52, 100]],
+      });
+      assert.equal(engine.onRestOrderbook(newerRestV21), true);
+      assert.equal(engine.bookBuffer.getLatest('m_rest')?.version, 21);
+      assert.equal(engine.bookBuffer.getLatest('m_rest')?.up.bestAsk, 0.54);
+    } finally {
+      store.close();
+    }
+  });
+
+  it('Post-review #3: markoutBump writes NULL when delayMs<=0 (excluded from mean) and uses de-vigged bumpMid - t0MStar when delayMs>0', () => {
+    const store = new StrategyStore(':memory:');
+    try {
+      const engine = new PaperTradingEngine(store);
+      const tStart = Date.UTC(2026, 11, 14, 0, 0, 0);
+      let p = 100_000;
+      for (let s = -3660; s <= 150; s++) {
+        p = s === 150 ? 100_018 : 100_000 + (s % 2 === 0 ? 5 : -5);
+        engine.onSpotTick(
+          { price: p, tsMs: tStart + s * 1000, bid: p - 0.5, ask: p + 0.5 },
+          tStart + s * 1000,
+        );
+      }
+      engine.setFrozenParams({
+        fusion: { ...createPriorFusionParams(), gamma: 0.7 },
+        syncGateMs: 2000,
+        momentumFirewallEnabled: false,
+      });
+      engine.setPredictClockOffsetMs(0);
+
+      // Round 1: delayMs = 0 => markoutBump MUST be NULL (not 0) and excluded from mean
+      engine.setActiveRound({
+        roundId: 'r_nobump',
+        marketId: 'm_nobump',
+        symbol: 'BTCUSDT',
+        startsAtMs: tStart,
+        endsAtMs: tStart + 300_000,
+        s0: 100_000,
+        feeRateBps: 200,
+        delayMs: 0,
+        priceFeedProvider: 'CHAINLINK',
+        tradingOpen: true,
+      });
+      const t0 = tStart + 150_000;
+      engine.onOrderbook(
+        normalizeYesOrderbook({
+          marketId: 'm_nobump',
+          version: 1,
+          updateTimestampMs: t0 - 20,
+          localRecvMs: t0,
+          asks: [[0.505, 200]],
+          bids: [[0.495, 200]],
+        }),
+      );
+      engine.onTick(t0);
+      engine.processPendingExecutions(t0 + 500);
+      engine.resolveRound('r_nobump', 100_010, 100_000, tStart + 301_000);
+
+      const noBumpRow = store.getResolvedTrades('PRIMARY_500MS').find((r) => r.roundId === 'r_nobump')!;
+      assert.ok(noBumpRow);
+      assert.equal(noBumpRow.bumpMid, null);
+      assert.equal(noBumpRow.bumpAsk, null);
+      assert.equal(noBumpRow.markoutBump, null);
+
+      const repNoBump = evaluateDecisionGates(store, { bootstrapReplicates: 50 });
+      assert.equal(repNoBump.primaryMarkoutBumpMean, null, 'delayMs<=0 NULL must not pollute bump mean');
+
+      // Round 2: delayMs = 150 with asymmetric vig (upMid=0.52, dnMid=0.50 => t0MStar=0.51 != t0Mid=0.52)
+      const tStart2 = tStart + 300_000;
+      for (let s = 1; s <= 150; s++) {
+        const px = s === 150 ? 100_019 : 100_000 + (s % 2 === 0 ? 5 : -5);
+        engine.onSpotTick(
+          { price: px, tsMs: tStart2 + s * 1000, bid: px - 0.5, ask: px + 0.5 },
+          tStart2 + s * 1000,
+        );
+      }
+      engine.setActiveRound({
+        roundId: 'r_vigbump',
+        marketId: 'm_vigbump',
+        symbol: 'BTCUSDT',
+        startsAtMs: tStart2,
+        endsAtMs: tStart2 + 300_000,
+        s0: 100_000,
+        feeRateBps: 200,
+        delayMs: 150,
+        priceFeedProvider: 'CHAINLINK',
+        tradingOpen: true,
+      });
+      const t0b = tStart2 + 150_000;
+      // Separate books with 2% vig: upMid=0.52, dnMid=0.50 => t0MStar = 0.5 + (0.52 - 0.50)/2 = 0.51
+      engine.onOrderbook(
+        normalizeSeparateOrderbooks({
+          marketId: 'm_vigbump',
+          version: 1,
+          updateTimestampMs: t0b - 20,
+          localRecvMs: t0b,
+          upAsks: [[0.53, 200]],
+          upBids: [[0.51, 200]],
+          downAsks: [[0.51, 200]],
+          downBids: [[0.49, 200]],
+        }),
+      );
+      engine.onTick(t0b);
+
+      // At t0 + 150ms, de-vigged mU* moves from 0.51 -> 0.53 (upMid=0.54, dnMid=0.48 => mU*=0.53)
+      // Expected markoutBump = bumpMid(0.53) - t0MStar(0.51) = +0.02 (NOT 0.53 - 0.52 = +0.01!)
+      engine.onOrderbook(
+        normalizeSeparateOrderbooks({
+          marketId: 'm_vigbump',
+          version: 2,
+          updateTimestampMs: t0b + 140,
+          localRecvMs: t0b + 150,
+          upAsks: [[0.55, 200]],
+          upBids: [[0.53, 200]],
+          downAsks: [[0.49, 200]],
+          downBids: [[0.47, 200]],
+        }),
+      );
+      engine.processPendingExecutions(t0b + 500);
+      engine.resolveRound('r_vigbump', 100_010, 100_000, tStart2 + 301_000);
+
+      const vigRow = store.getResolvedTrades('PRIMARY_500MS').find((r) => r.roundId === 'r_vigbump')!;
+      assert.ok(vigRow);
+      assert.ok(Math.abs((vigRow.bumpMid ?? 0) - 0.53) < 1e-9);
+      assert.ok(
+        Math.abs((vigRow.markoutBump ?? 0) - 0.02) < 1e-9,
+        `expected bumpMid(0.53) - t0MStar(0.51) = 0.02, got ${vigRow.markoutBump}`,
+      );
+
+      // Mean across both rounds MUST be 0.02 (r_nobump's NULL excluded, not averaged as 0.01!)
+      const repBoth = evaluateDecisionGates(store, { bootstrapReplicates: 50 });
+      assert.ok(Math.abs((repBoth.primaryMarkoutBumpMean ?? 0) - 0.02) < 1e-9);
+    } finally {
+      store.close();
     }
   });
 });

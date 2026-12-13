@@ -11,7 +11,7 @@
 - **P0-2 同步门防误杀**：`crossFeedSkewMs` 移出 `syncLagMs` 单独落盘；启动即调用 `calibrateBinanceClock()` 并每 10 分钟重校；`predictTransitLagMs` 仅在心跳时钟偏移校准后进入同步门。
 - **P0-3 WS 看门狗与乱序防护**：Binance 15s / Predict 40s 看门狗主动断连单流重连（防双流）；`BinanceDualFeed` 提供 `includeAggTrade` 开关（`paper`=`false`，`preflight`=`true`）；`PredictWsClient` 执行 `version` 单调递增校验，重连自动清缓存并 REST 对齐盘口。
 - **P1-4 平盘 50-50 同轨**：默认 `FLAT_PAYOUT_PRIMARY=0.5`，`StrategyStore.flatPayoutPrimary` 自动透传至 `decisionGates -> evaluateClusteredCalibration(useFlat05Target)`，交易与校准严格同轨。
-- **P1-5 减速带拆段**：解析嵌套 `raw.speedBump.{delayMs, isRemovalLocked}`，抓取 `t0 + delayMs` 锚点（`bump_mid`/`bump_ask`/`markout_bump = bumpMid - t0Mid`），报表拆段输出减速带段均值与成交后 5s/15s markout。
+- **P1-5 减速带拆段**：解析嵌套 `raw.speedBump.{delayMs, isRemovalLocked}`，抓取 `t0 + delayMs` 锚点（`bump_mid`/`bump_ask`/`markout_bump = bumpMid - t0MStar` 去水同口径，`delayMs <= 0` 记 `NULL` 不进均值），报表拆段输出减速带段均值与成交后 5s/15s markout。
 - **P1-6 消除未来泄漏与缺盘口口径**：`OrderbookHistoryBuffer.getSnapshotAt` 无 `<= targetMs` 快照时严格返回 `null`；成交时刻无盘口记 `fill_fraction = NULL` 与 `fill_skip_reason = 'MISSING_BOOK_AT_FILL'`，不计入未成交分母。
 - **P1-7 `settlementsPending` 开关**：未确认主网非空盘口前默认 `DEDUCT_PENDING_SETTLEMENTS=false`，并打印对比日志（见 [docs/preflight-verification.md](docs/preflight-verification.md)）。
 - **P2 性能与一致性**：`sync_telemetry` 内存按分钟聚合写 `sync_telemetry_1m`、prepared statements 缓存、异步 JSONL、`SHADOW_EXCLUDED` 按原因组合去重、`marketChanged` 同步更新 `rounds.s0`、`walkForward` 严格限 `utc_day < targetUtcDay` 且统一轮次权重、老库 `ALTER TABLE ADD COLUMN` 自动兼容。

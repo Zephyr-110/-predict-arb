@@ -275,6 +275,23 @@ export class PaperTradingEngine {
   }
 
   /**
+   * REST orderbook backfill after WS reconnect: compare version first and discard
+   * if WS has already pushed a newer (or equal/fresher) snapshot.
+   */
+  public onRestOrderbook(book: DualSideBook): boolean {
+    const latest = this.bookBuffer.getLatest(book.marketId);
+    if (
+      latest &&
+      (book.version < latest.version ||
+        (book.version === latest.version && book.updateTimestampMs <= latest.updateTimestampMs))
+    ) {
+      return false;
+    }
+    this.bookBuffer.push(book);
+    return true;
+  }
+
+  /**
    * Compute P0-2 compliant sync metrics:
    * - `crossFeedSkewMs` is recorded for observability ONLY (never enters `syncLagMs`).
    * - `predictTransitLagMs` enters `syncLagMs` ONLY when server clock offset is calibrated;
@@ -526,27 +543,37 @@ export class PaperTradingEngine {
       const p = this.pendingExecutions[i]!;
 
       // P1-5: Speed-bump segment anchor (t0 -> t0 + delayMs)
+      // delayMs <= 0 => write NULL (excluded from mean); otherwise de-vigged bumpMid - t0MStar
       if (!p.bumpDone && nowMs >= p.bumpTargetMs) {
-        const bookAtBump = this.bookBuffer.getSnapshotAt(p.signal.marketId, p.bumpTargetMs);
         p.bumpDone = true;
-        if (bookAtBump) {
-          const bumpMid = this.getSideMid(bookAtBump, p.signal.side);
-          const bumpAsk =
-            p.signal.side === 'UP' ? bookAtBump.up.bestAsk : bookAtBump.down.bestAsk;
-          const markoutBump = bumpMid !== null ? bumpMid - p.signal.t0Mid : null;
-          this.store.updateTradeBump({
-            signalId: p.signal.signalId,
-            bumpMid,
-            bumpAsk,
-            markoutBump,
-          });
-        } else {
+        if ((p.signal.bumpDelayMs ?? 0) <= 0) {
           this.store.updateTradeBump({
             signalId: p.signal.signalId,
             bumpMid: null,
             bumpAsk: null,
             markoutBump: null,
           });
+        } else {
+          const bookAtBump = this.bookBuffer.getSnapshotAt(p.signal.marketId, p.bumpTargetMs);
+          if (bookAtBump) {
+            const bumpMid = this.getSideMid(bookAtBump, p.signal.side);
+            const bumpAsk =
+              p.signal.side === 'UP' ? bookAtBump.up.bestAsk : bookAtBump.down.bestAsk;
+            const markoutBump = bumpMid !== null ? bumpMid - p.signal.t0MStar : null;
+            this.store.updateTradeBump({
+              signalId: p.signal.signalId,
+              bumpMid,
+              bumpAsk,
+              markoutBump,
+            });
+          } else {
+            this.store.updateTradeBump({
+              signalId: p.signal.signalId,
+              bumpMid: null,
+              bumpAsk: null,
+              markoutBump: null,
+            });
+          }
         }
       }
 

@@ -145,7 +145,12 @@ async function main(): Promise<void> {
           const book = normalizeYesOrderbook(raw, {
             deductPendingSettlements: cfg.deductPendingSettlements,
           });
-          engine.onOrderbook(book);
+          const applied = engine.onRestOrderbook(book);
+          if (!applied) {
+            console.log(
+              `[PREDICT-WS] Ignored stale REST backfill market=${mid} version=${book.version} (newer WS snapshot already present)`,
+            );
+          }
         })
         .catch((err) => {
           console.warn(
