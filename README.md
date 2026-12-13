@@ -45,6 +45,12 @@ npm run paper
 
 # 5. 生成校准、减速带拆段与判死/晋级报告
 npm run evaluate
+
+# 6. 构建并启动只读前端看板（读写分离，仅读 SQLite，不碰纸盘进程）
+pnpm --dir dashboard install
+npm run dashboard:build
+npm run dashboard
+# 阿里云 Caddy 反代 predict-arb.zephyr110.com 详见 deploy/README.md
 ```
 
 ---

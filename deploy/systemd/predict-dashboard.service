@@ -1,0 +1,21 @@
+[Unit]
+Description=Predict.fun 5m Strategy Read-Only Dashboard Server (Reader)
+# Intentionally NO Requires= or BindsTo= on predict-paper.service:
+# restarting either process never affects the other.
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/predict-arb
+EnvironmentFile=-/opt/predict-arb/.env
+Environment=DASHBOARD_HOST=127.0.0.1
+Environment=DASHBOARD_PORT=8787
+ExecStart=/usr/bin/env node /opt/predict-arb/src/scripts/dashboard.ts
+Restart=always
+RestartSec=3
+MemoryMax=256M
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

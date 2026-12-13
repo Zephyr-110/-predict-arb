@@ -1,0 +1,1121 @@
+import { existsSync, readdirSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { bootstrapMean, evaluateClusteredCalibration } from '../analytics/calibration.ts';
+import { fitBayesianMarketFusion } from '../analytics/walkForward.ts';
+import { computeSpecHash, STRATEGY_SPEC_V2_1 } from '../config/specV21.ts';
+import type { RoundOutcome, Side } from '../math/orderbook.ts';
+import type { FlatTier } from '../math/probability.ts';
+import { mean, quantile } from '../math/stats.ts';
+import type { ResolvedCalibrationRow, SignalTrack } from '../storage/store.ts';
+
+export type SemanticStatus = 'ok' | 'warn' | 'kill' | 'pending';
+
+export interface DashboardTopBar {
+  status: 'LIVE' | 'STALE' | 'OFFLINE' | 'EMPTY';
+  updatedAtMs: number | null;
+  ageSec: number | null;
+  roundId: string | null;
+  marketId: string | null;
+  symbol: string | null;
+  startsAtMs: number | null;
+  endsAtMs: number | null;
+  remainingSec: number | null;
+  s0: number | null;
+  spotPrice: number | null;
+  st: number | null;
+  distanceBps: number | null;
+  upAsk: number | null;
+  dnAsk: number | null;
+  upBid: number | null;
+  dnBid: number | null;
+  spread: number | null;
+  sigmaFast: number | null;
+  sigmaSlow: number | null;
+  sigmaEff: number | null;
+  basisEwmaBps: number | null;
+  basisDevBps: number | null;
+  perpSpotSpreadBps: number | null;
+  coldStart: boolean | null;
+  coldStartMinutes: number | null;
+  oracleMode: string | null;
+  breakerFlags: string[];
+}
+
+export interface EquityPoint {
+  idx: number;
+  tsMs: number;
+  roundId: string;
+  pnl: number;
+  cumPnl: number;
+  side: Side;
+  outcome: RoundOutcome;
+}
+
+export interface RecentSignalItem {
+  signalId: string;
+  t0Ms: number;
+  roundId: string;
+  side: Side;
+  netEdge: number;
+  t0Ask: number;
+  fillFraction: number | null;
+  fillSkipReason: string | null;
+  fillStatus: 'FILLED' | 'PARTIAL' | 'UNFILLED' | 'MISSING_BOOK' | 'PENDING';
+  pnl: number | null;
+  markout5s: number | null;
+  markoutBump: number | null;
+  outcome: RoundOutcome | null;
+  excluded: boolean;
+  exclusionReasons: string[];
+}
+
+export interface DashboardTrackSignals {
+  track: SignalTrack;
+  triggerCount: number;
+  filledCount: number;
+  unfilledCount: number;
+  missingBookCount: number;
+  pendingCount: number;
+  cumulativePnl: number;
+  winRate: number | null;
+  winCount: number;
+  lossCount: number;
+  flatCount: number;
+  unfilledDirectionAccuracy: number | null;
+  unfilledResolvedDirectionalCount: number;
+  avgMarkout5s: number | null;
+  avgMarkout5sNet: number | null;
+  avgMarkoutBump: number | null;
+  equityCurve: EquityPoint[];
+  recentSignals: RecentSignalItem[];
+}
+
+export interface CalibrationBin {
+  binIndex: number;
+  rangeLabel: string;
+  rangeLow: number;
+  rangeHigh: number;
+  count: number;
+  meanModelProb: number;
+  meanMarketProb: number;
+  empiricalFreq: number;
+}
+
+export interface DashboardKillSwitch {
+  id: string;
+  shortName: string;
+  rule: string;
+  status: SemanticStatus;
+  valueText: string;
+  thresholdText: string;
+  detail: string;
+}
+
+export interface DashboardCalibration {
+  gamma: number | null;
+  gammaFrozen: number | null;
+  gammaSe: number | null;
+  gammaProbGt010: number | null;
+  gammaStatus: SemanticStatus;
+  alpha: number | null;
+  alphaSe: number | null;
+  modelLogLoss: number | null;
+  marketLogLoss: number | null;
+  deltaLogLoss: number | null;
+  deltaLogLossCiLow: number | null;
+  deltaLogLossCiHigh: number | null;
+  modelBrier: number | null;
+  marketBrier: number | null;
+  deltaBrier: number | null;
+  roundCount: number;
+  snapshotCount: number;
+  elapsedDays: number;
+  flatPayoutPrimary: number;
+  verdict: 'KILL' | 'PROMOTE_CANARY' | 'CONTINUE_PAPER' | 'NO_DATA';
+  calibrationBins: CalibrationBin[];
+  byTau: Array<{
+    targetTauSec: number;
+    snapshotCount: number;
+    modelLogLoss: number;
+    marketLogLoss: number;
+    deltaLogLoss: number;
+  }>;
+  killSwitches: DashboardKillSwitch[];
+}
+
+export interface DashboardHealth {
+  paperAlive: boolean;
+  uptimeSec: number | null;
+  processStartedAtMs: number | null;
+  syncP50Ms: number | null;
+  syncP95Ms: number | null;
+  syncP99Ms: number | null;
+  syncSampleCount: number;
+  syncStatus: SemanticStatus;
+  wsReconnectCount: number | null;
+  predictWsReconnects: number | null;
+  binanceWsReconnects: number | null;
+  breakerStatus: SemanticStatus;
+  breakerLabel: string;
+  breakerFlags: string[];
+  logSizeBytes: number;
+  dbSizeBytes: number;
+  specVersion: string;
+  specHash: string;
+}
+
+export interface DashboardPayload {
+  serverTimeMs: number;
+  hasData: boolean;
+  dbReadable: boolean;
+  dbError: string | null;
+  topBar: DashboardTopBar;
+  signalsByTrack: Record<string, DashboardTrackSignals>;
+  calibration: DashboardCalibration;
+  health: DashboardHealth;
+}
+
+export interface DashboardReaderOptions {
+  dbPath: string;
+  jsonlDir: string;
+  nowMs?: number;
+  bootstrapReplicates?: number;
+}
+
+function getFileSizeSafe(path: string): number {
+  try {
+    return statSync(path).size;
+  } catch {
+    return 0;
+  }
+}
+
+function getDirSizeRecursive(dirPath: string): number {
+  if (!dirPath || !existsSync(dirPath)) return 0;
+  let total = 0;
+  try {
+    const entries = readdirSync(dirPath, { withFileTypes: true });
+    for (const ent of entries) {
+      const full = join(dirPath, ent.name);
+      if (ent.isFile()) {
+        total += getFileSizeSafe(full);
+      } else if (ent.isDirectory()) {
+        total += getDirSizeRecursive(full);
+      }
+    }
+  } catch {
+    return 0;
+  }
+  return total;
+}
+
+function safeFinite(v: number | null | undefined): number | null {
+  return typeof v === 'number' && Number.isFinite(v) ? v : null;
+}
+
+function emptyTrackSignals(track: SignalTrack): DashboardTrackSignals {
+  return {
+    track,
+    triggerCount: 0,
+    filledCount: 0,
+    unfilledCount: 0,
+    missingBookCount: 0,
+    pendingCount: 0,
+    cumulativePnl: 0,
+    winRate: null,
+    winCount: 0,
+    lossCount: 0,
+    flatCount: 0,
+    unfilledDirectionAccuracy: null,
+    unfilledResolvedDirectionalCount: 0,
+    avgMarkout5s: null,
+    avgMarkout5sNet: null,
+    avgMarkoutBump: null,
+    equityCurve: [],
+    recentSignals: [],
+  };
+}
+
+function buildEmptyKillSwitches(): DashboardKillSwitch[] {
+  return [
+    {
+      id: 'K1_CALIBRATION_LL',
+      shortName: 'K1 校准劣化',
+      rule: '5天后 ΔLL CI下界 > 0',
+      status: 'pending',
+      valueText: '—',
+      thresholdText: 'CI下界 ≤ 0',
+      detail: '暂无校准数据',
+    },
+    {
+      id: 'K2_MARKOUT_FAST_KILL',
+      shortName: 'K2 Markout快杀',
+      rule: '80笔成交 markout 显著为负',
+      status: 'pending',
+      valueText: '0 / 80',
+      thresholdText: 'CI上界 ≥ 0',
+      detail: '暂无成交样本',
+    },
+    {
+      id: 'K3_GAMMA_COLLAPSE',
+      shortName: 'K3 γ后验坍缩',
+      rule: '14天 P(γ>0.10) < 10%',
+      status: 'pending',
+      valueText: '—',
+      thresholdText: '≥ 10%',
+      detail: '暂无校准轮次',
+    },
+    {
+      id: 'K4_EV_COLLAPSE',
+      shortName: 'K4 EV坍缩',
+      rule: '150笔 P(EV>0) < 10%',
+      status: 'pending',
+      valueText: '0 / 150',
+      thresholdText: '≥ 10%',
+      detail: '暂无成交样本',
+    },
+    {
+      id: 'K5_LOW_TRIGGERS',
+      shortName: 'K5 低触发频次',
+      rule: '14天主轨触发 < 30',
+      status: 'pending',
+      valueText: '0 / 30',
+      thresholdText: '≥ 30 笔/14d',
+      detail: '暂无运行天数',
+    },
+    {
+      id: 'K6_SYNC_P95',
+      shortName: 'K6 同步延迟',
+      rule: '同步 P95 > 2000ms',
+      status: 'pending',
+      valueText: '—',
+      thresholdText: '≤ 2000ms',
+      detail: '暂无同步采样',
+    },
+  ];
+}
+
+function buildEmptyPayload(
+  serverTimeMs: number,
+  dbReadable: boolean,
+  dbError: string | null,
+  dbSizeBytes: number,
+  logSizeBytes: number,
+): DashboardPayload {
+  const tracks: SignalTrack[] = [
+    'PRIMARY_500MS',
+    'SHADOW_LAT_800MS',
+    'SHADOW_LAT_0MS',
+    'SHADOW_EXCLUDED',
+  ];
+  const signalsByTrack: Record<string, DashboardTrackSignals> = {};
+  for (const t of tracks) signalsByTrack[t] = emptyTrackSignals(t);
+
+  return {
+    serverTimeMs,
+    hasData: false,
+    dbReadable,
+    dbError,
+    topBar: {
+      status: 'EMPTY',
+      updatedAtMs: null,
+      ageSec: null,
+      roundId: null,
+      marketId: null,
+      symbol: null,
+      startsAtMs: null,
+      endsAtMs: null,
+      remainingSec: null,
+      s0: null,
+      spotPrice: null,
+      st: null,
+      distanceBps: null,
+      upAsk: null,
+      dnAsk: null,
+      upBid: null,
+      dnBid: null,
+      spread: null,
+      sigmaFast: null,
+      sigmaSlow: null,
+      sigmaEff: null,
+      basisEwmaBps: null,
+      basisDevBps: null,
+      perpSpotSpreadBps: null,
+      coldStart: null,
+      coldStartMinutes: null,
+      oracleMode: null,
+      breakerFlags: [],
+    },
+    signalsByTrack,
+    calibration: {
+      gamma: null,
+      gammaFrozen: null,
+      gammaSe: null,
+      gammaProbGt010: null,
+      gammaStatus: 'pending',
+      alpha: null,
+      alphaSe: null,
+      modelLogLoss: null,
+      marketLogLoss: null,
+      deltaLogLoss: null,
+      deltaLogLossCiLow: null,
+      deltaLogLossCiHigh: null,
+      modelBrier: null,
+      marketBrier: null,
+      deltaBrier: null,
+      roundCount: 0,
+      snapshotCount: 0,
+      elapsedDays: 0,
+      flatPayoutPrimary: STRATEGY_SPEC_V2_1.execution.flatPayoutPrimaryDefault,
+      verdict: 'NO_DATA',
+      calibrationBins: [],
+      byTau: [],
+      killSwitches: buildEmptyKillSwitches(),
+    },
+    health: {
+      paperAlive: false,
+      uptimeSec: null,
+      processStartedAtMs: null,
+      syncP50Ms: null,
+      syncP95Ms: null,
+      syncP99Ms: null,
+      syncSampleCount: 0,
+      syncStatus: 'pending',
+      wsReconnectCount: null,
+      predictWsReconnects: null,
+      binanceWsReconnects: null,
+      breakerStatus: 'pending',
+      breakerLabel: '无数据',
+      breakerFlags: [],
+      logSizeBytes,
+      dbSizeBytes,
+      specVersion: STRATEGY_SPEC_V2_1.version,
+      specHash: computeSpecHash(),
+    },
+  };
+}
+
+function buildCalibrationBins(
+  rows: readonly ResolvedCalibrationRow[],
+  useFlat05: boolean,
+  numBins = 10,
+): CalibrationBin[] {
+  if (rows.length === 0) return [];
+  const buckets: Array<{ model: number[]; market: number[]; y: number[] }> = Array.from(
+    { length: numBins },
+    () => ({ model: [], market: [], y: [] }),
+  );
+
+  for (const r of rows) {
+    const pModel = useFlat05 ? (1 - r.pFlatHat) * r.qUp + 0.5 * r.pFlatHat : r.pFinalUp;
+    const y = useFlat05 ? r.yUpFlat05 : r.yUp;
+    const idx = Math.min(numBins - 1, Math.max(0, Math.floor(pModel * numBins)));
+    const b = buckets[idx]!;
+    b.model.push(pModel);
+    b.market.push(r.mUStar);
+    b.y.push(y);
+  }
+
+  const out: CalibrationBin[] = [];
+  for (let i = 0; i < numBins; i++) {
+    const b = buckets[i]!;
+    if (b.model.length === 0) continue;
+    const lo = i / numBins;
+    const hi = (i + 1) / numBins;
+    out.push({
+      binIndex: i,
+      rangeLabel: `${Math.round(lo * 100)}–${Math.round(hi * 100)}%`,
+      rangeLow: lo,
+      rangeHigh: hi,
+      count: b.model.length,
+      meanModelProb: mean(b.model),
+      meanMarketProb: mean(b.market),
+      empiricalFreq: mean(b.y),
+    });
+  }
+  return out;
+}
+
+/**
+ * STRICT READ-ONLY SQLite reader for the dashboard API.
+ * Opens SQLite with `{ readOnly: true }`, never mutates DB state, handles missing files/tables
+ * cleanly, and closes immediately so DB file rotation / paper restarts never conflict.
+ */
+export function readDashboardSnapshot(options: DashboardReaderOptions): DashboardPayload {
+  const nowMs = options.nowMs ?? Date.now();
+  const replicates = options.bootstrapReplicates ?? 600;
+
+  const dbSizeBytes =
+    getFileSizeSafe(options.dbPath) +
+    getFileSizeSafe(`${options.dbPath}-wal`) +
+    getFileSizeSafe(`${options.dbPath}-shm`);
+  const logSizeBytes = getDirSizeRecursive(options.jsonlDir);
+
+  if (!existsSync(options.dbPath)) {
+    return buildEmptyPayload(nowMs, false, null, dbSizeBytes, logSizeBytes);
+  }
+
+  let db: DatabaseSync | null = null;
+  try {
+    db = new DatabaseSync(options.dbPath, { readOnly: true });
+    db.exec('PRAGMA busy_timeout = 3000; PRAGMA query_only = ON;');
+
+    const tables = new Set(
+      (
+        db
+          .prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`)
+          .all() as Array<{ name: string }>
+      ).map((r) => r.name),
+    );
+
+    const hasTable = (name: string): boolean => tables.has(name);
+    const getColumns = (table: string): Set<string> => {
+      if (!hasTable(table)) return new Set();
+      return new Set(
+        (db!.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map(
+          (c) => c.name,
+        ),
+      );
+    };
+
+    // Determine spec & flatPayoutPrimary from latest run record
+    let flatPayoutPrimary: number = STRATEGY_SPEC_V2_1.execution.flatPayoutPrimaryDefault;
+    let specVersion: string = STRATEGY_SPEC_V2_1.version;
+    let specHash: string = computeSpecHash();
+    if (hasTable('runs')) {
+      const latestRun = db
+        .prepare(
+          `SELECT spec_version, spec_hash, flat_payout_primary FROM runs ORDER BY started_at_ms DESC LIMIT 1`,
+        )
+        .get() as
+        | { spec_version: string; spec_hash: string; flat_payout_primary: number }
+        | undefined;
+      if (latestRun) {
+        specVersion = String(latestRun.spec_version);
+        specHash = String(latestRun.spec_hash);
+        flatPayoutPrimary = Number(latestRun.flat_payout_primary);
+      }
+    }
+
+    // 1. Live State (Layer 1 & Layer 4)
+    let liveRow: Record<string, unknown> | undefined;
+    if (hasTable('live_state')) {
+      liveRow = db.prepare(`SELECT * FROM live_state WHERE id = 1`).get() as
+        | Record<string, unknown>
+        | undefined;
+    }
+
+    let topBar: DashboardTopBar;
+    let paperAlive = false;
+    let uptimeSec: number | null = null;
+    let processStartedAtMs: number | null = null;
+    let wsReconnectCount: number | null = null;
+    let predictWsReconnects: number | null = null;
+    let binanceWsReconnects: number | null = null;
+    let breakerFlags: string[] = [];
+
+    if (liveRow) {
+      const updatedAtMs = Number(liveRow.updated_at_ms);
+      const ageMs = Math.max(0, nowMs - updatedAtMs);
+      const ageSec = ageMs / 1000;
+      const status: DashboardTopBar['status'] =
+        ageMs <= 15_000 ? 'LIVE' : ageMs <= 60_000 ? 'STALE' : 'OFFLINE';
+      paperAlive = status === 'LIVE' || status === 'STALE';
+      processStartedAtMs = Number(liveRow.process_started_at_ms);
+      uptimeSec = paperAlive ? Math.max(0, (nowMs - processStartedAtMs) / 1000) : null;
+      wsReconnectCount = Number(liveRow.ws_reconnect_count ?? 0);
+      predictWsReconnects = Number(liveRow.predict_ws_reconnects ?? 0);
+      binanceWsReconnects = Number(liveRow.binance_ws_reconnects ?? 0);
+      try {
+        breakerFlags = JSON.parse(String(liveRow.breaker_flags_json ?? '[]')) as string[];
+      } catch {
+        breakerFlags = [];
+      }
+
+      const endsAtMs = liveRow.ends_at_ms === null ? null : Number(liveRow.ends_at_ms);
+      const rawRem = liveRow.remaining_sec === null ? null : Number(liveRow.remaining_sec);
+      const remainingSec =
+        status === 'LIVE' && endsAtMs !== null
+          ? Math.max(0, (endsAtMs - nowMs) / 1000)
+          : rawRem;
+
+      topBar = {
+        status,
+        updatedAtMs,
+        ageSec,
+        roundId: liveRow.round_id === null ? null : String(liveRow.round_id),
+        marketId: liveRow.market_id === null ? null : String(liveRow.market_id),
+        symbol: liveRow.symbol === null ? null : String(liveRow.symbol),
+        startsAtMs: liveRow.starts_at_ms === null ? null : Number(liveRow.starts_at_ms),
+        endsAtMs,
+        remainingSec,
+        s0: liveRow.s0 === null ? null : Number(liveRow.s0),
+        spotPrice: liveRow.spot_price === null ? null : Number(liveRow.spot_price),
+        st: liveRow.st === null ? null : Number(liveRow.st),
+        distanceBps: liveRow.distance_bps === null ? null : Number(liveRow.distance_bps),
+        upAsk: liveRow.up_ask === null ? null : Number(liveRow.up_ask),
+        dnAsk: liveRow.dn_ask === null ? null : Number(liveRow.dn_ask),
+        upBid: liveRow.up_bid === null ? null : Number(liveRow.up_bid),
+        dnBid: liveRow.dn_bid === null ? null : Number(liveRow.dn_bid),
+        spread: liveRow.spread === null ? null : Number(liveRow.spread),
+        sigmaFast: liveRow.sigma_fast === null ? null : Number(liveRow.sigma_fast),
+        sigmaSlow: liveRow.sigma_slow === null ? null : Number(liveRow.sigma_slow),
+        sigmaEff: liveRow.sigma_eff === null ? null : Number(liveRow.sigma_eff),
+        basisEwmaBps: liveRow.basis_ewma_bps === null ? null : Number(liveRow.basis_ewma_bps),
+        basisDevBps: liveRow.basis_dev_bps === null ? null : Number(liveRow.basis_dev_bps),
+        perpSpotSpreadBps:
+          liveRow.perp_spot_spread_bps === null ? null : Number(liveRow.perp_spot_spread_bps),
+        coldStart: Number(liveRow.cold_start) === 1,
+        coldStartMinutes: Number(liveRow.cold_start_minutes ?? 0),
+        oracleMode: liveRow.oracle_mode === null ? null : String(liveRow.oracle_mode),
+        breakerFlags,
+      };
+    } else {
+      topBar = buildEmptyPayload(nowMs, true, null, dbSizeBytes, logSizeBytes).topBar;
+    }
+
+    // 2. Observed days
+    const elapsedDays = hasTable('rounds')
+      ? Number(
+          (
+            db.prepare(`SELECT COUNT(DISTINCT utc_day) AS cnt FROM rounds`).get() as {
+              cnt: number;
+            }
+          ).cnt,
+        )
+      : 0;
+
+    // 3. Calibration snapshots & Bayesian gamma/alpha + 10-bin calibration curve
+    const calRows: ResolvedCalibrationRow[] = [];
+    if (hasTable('calibration_snapshots')) {
+      const rows = db
+        .prepare(
+          `SELECT round_id, utc_day, target_tau_sec, flat_tier, p_cont_up, m_u_star, q_up,
+                  p_final_up, p_flat_hat, outcome, y_up, y_up_flat05
+           FROM calibration_snapshots
+           WHERE outcome IS NOT NULL AND cold_start = 0
+           ORDER BY captured_at_ms ASC`,
+        )
+        .all() as Array<Record<string, unknown>>;
+      for (const r of rows) {
+        calRows.push({
+          roundId: String(r.round_id),
+          utcDay: String(r.utc_day),
+          targetTauSec: Number(r.target_tau_sec),
+          flatTier: (r.flat_tier === 'NEAR' ? 'NEAR' : 'FAR') as FlatTier,
+          pContUp: Number(r.p_cont_up),
+          mUStar: Number(r.m_u_star),
+          qUp: Number(r.q_up),
+          pFinalUp: Number(r.p_final_up),
+          pFlatHat: Number(r.p_flat_hat),
+          outcome: String(r.outcome) as RoundOutcome,
+          yUp: Number(r.y_up),
+          yUpFlat05: Number(r.y_up_flat05),
+        });
+      }
+    }
+
+    const useFlat05 = flatPayoutPrimary === 0.5;
+    const calEval = evaluateClusteredCalibration(calRows, {
+      replicates,
+      seed: STRATEGY_SPEC_V2_1.decisionGates.bootstrapSeed,
+      useFlat05Target: useFlat05,
+    });
+    const gammaFit = fitBayesianMarketFusion(calRows);
+    const calibrationBins = buildCalibrationBins(calRows, useFlat05, 10);
+
+    // 4. Trade Signals (Layer 2)
+    const targetTracks: SignalTrack[] = [
+      'PRIMARY_500MS',
+      'SHADOW_LAT_800MS',
+      'SHADOW_LAT_0MS',
+      'SHADOW_EXCLUDED',
+    ];
+    const signalsByTrack: Record<string, DashboardTrackSignals> = {};
+    for (const t of targetTracks) signalsByTrack[t] = emptyTrackSignals(t);
+
+    interface RawTradeRow {
+      signal_id: string;
+      round_id: string;
+      track: SignalTrack;
+      t0_ms: number;
+      side: Side;
+      net_edge: number;
+      t0_ask: number;
+      fill_fraction: number | null;
+      fill_skip_reason: string | null;
+      markout_bump: number | null;
+      markout_5s_gross: number | null;
+      markout_5s_net: number | null;
+      markout_15s_gross: number | null;
+      outcome: RoundOutcome | null;
+      pnl_primary: number | null;
+      excluded: number;
+      exclusion_reasons_json: string;
+      resolved: number;
+    }
+
+    const primaryFilledPnls: number[] = [];
+    const primaryM5Gross: number[] = [];
+    const primaryM15Gross: number[] = [];
+
+    if (hasTable('trade_signals')) {
+      const sigCols = getColumns('trade_signals');
+      const skipCol = sigCols.has('fill_skip_reason') ? 'fill_skip_reason' : 'NULL AS fill_skip_reason';
+      const bumpCol = sigCols.has('markout_bump') ? 'markout_bump' : 'NULL AS markout_bump';
+
+      const allSigs = db
+        .prepare(
+          `SELECT signal_id, round_id, track, t0_ms, side, net_edge, t0_ask,
+                  fill_fraction, ${skipCol}, ${bumpCol},
+                  markout_5s_gross, markout_5s_net, markout_15s_gross,
+                  outcome, pnl_primary, excluded, exclusion_reasons_json, resolved
+           FROM trade_signals
+           WHERE track IN ('PRIMARY_500MS', 'SHADOW_LAT_800MS', 'SHADOW_LAT_0MS', 'SHADOW_EXCLUDED')
+           ORDER BY t0_ms ASC`,
+        )
+        .all() as unknown as RawTradeRow[];
+
+      const grouped = new Map<SignalTrack, RawTradeRow[]>();
+      for (const t of targetTracks) grouped.set(t, []);
+      for (const row of allSigs) {
+        grouped.get(row.track)?.push(row);
+      }
+
+      for (const track of targetTracks) {
+        const list = grouped.get(track) ?? [];
+        const res = emptyTrackSignals(track);
+        res.triggerCount = list.length;
+
+        let cumPnl = 0;
+        let unfilledDirCorrect = 0;
+        let unfilledDirTotal = 0;
+        const m5g: number[] = [];
+        const m5n: number[] = [];
+        const mBump: number[] = [];
+
+        for (const r of list) {
+          const isResolved = Number(r.resolved) === 1;
+          const ff = r.fill_fraction === null ? null : Number(r.fill_fraction);
+          const pnl = r.pnl_primary === null ? null : Number(r.pnl_primary);
+
+          if (!isResolved && ff === null && r.fill_skip_reason === null) {
+            res.pendingCount++;
+          } else if (ff === null) {
+            res.missingBookCount++;
+          } else if (ff > 0) {
+            res.filledCount++;
+            if (r.markout_5s_gross !== null) m5g.push(Number(r.markout_5s_gross));
+            if (r.markout_5s_net !== null) m5n.push(Number(r.markout_5s_net));
+            if (track === 'PRIMARY_500MS' && isResolved) {
+              if (pnl !== null) primaryFilledPnls.push(pnl);
+              if (r.markout_5s_gross !== null) primaryM5Gross.push(Number(r.markout_5s_gross));
+              if (r.markout_15s_gross !== null) primaryM15Gross.push(Number(r.markout_15s_gross));
+            }
+            if (isResolved && pnl !== null && r.outcome !== null) {
+              cumPnl += pnl;
+              if (r.outcome === 'FLAT') res.flatCount++;
+              else if (r.outcome === r.side) res.winCount++;
+              else res.lossCount++;
+              res.equityCurve.push({
+                idx: res.equityCurve.length + 1,
+                tsMs: Number(r.t0_ms),
+                roundId: String(r.round_id),
+                pnl,
+                cumPnl,
+                side: r.side,
+                outcome: r.outcome,
+              });
+            }
+          } else {
+            res.unfilledCount++;
+            if (isResolved && (r.outcome === 'UP' || r.outcome === 'DOWN')) {
+              unfilledDirTotal++;
+              if (r.outcome === r.side) unfilledDirCorrect++;
+            }
+          }
+
+          if (r.markout_bump !== null) {
+            mBump.push(Number(r.markout_bump));
+          }
+        }
+
+        res.cumulativePnl = cumPnl;
+        const resolvedFilledTotal = res.winCount + res.lossCount + res.flatCount;
+        res.winRate =
+          resolvedFilledTotal > 0 ? res.winCount / resolvedFilledTotal : null;
+        res.unfilledResolvedDirectionalCount = unfilledDirTotal;
+        res.unfilledDirectionAccuracy =
+          unfilledDirTotal > 0 ? unfilledDirCorrect / unfilledDirTotal : null;
+        res.avgMarkout5s = m5g.length > 0 ? mean(m5g) : null;
+        res.avgMarkout5sNet = m5n.length > 0 ? mean(m5n) : null;
+        res.avgMarkoutBump = mBump.length > 0 ? mean(mBump) : null;
+
+        // Latest 50 signals (descending by time)
+        const recent = list.slice(-50).reverse();
+        res.recentSignals = recent.map((r) => {
+          const ff = r.fill_fraction === null ? null : Number(r.fill_fraction);
+          const isResolved = Number(r.resolved) === 1;
+          let fillStatus: RecentSignalItem['fillStatus'];
+          if (ff === null && r.fill_skip_reason) fillStatus = 'MISSING_BOOK';
+          else if (ff === null && !isResolved) fillStatus = 'PENDING';
+          else if (ff === null) fillStatus = 'MISSING_BOOK';
+          else if (ff >= 0.999) fillStatus = 'FILLED';
+          else if (ff > 0) fillStatus = 'PARTIAL';
+          else fillStatus = 'UNFILLED';
+
+          let reasons: string[] = [];
+          try {
+            reasons = JSON.parse(String(r.exclusion_reasons_json ?? '[]')) as string[];
+          } catch {
+            reasons = [];
+          }
+
+          return {
+            signalId: String(r.signal_id),
+            t0Ms: Number(r.t0_ms),
+            roundId: String(r.round_id),
+            side: r.side,
+            netEdge: Number(r.net_edge),
+            t0Ask: Number(r.t0_ask),
+            fillFraction: ff,
+            fillSkipReason: r.fill_skip_reason === null ? null : String(r.fill_skip_reason),
+            fillStatus,
+            pnl: r.pnl_primary === null ? null : Number(r.pnl_primary),
+            markout5s: r.markout_5s_gross === null ? null : Number(r.markout_5s_gross),
+            markoutBump: r.markout_bump === null ? null : Number(r.markout_bump),
+            outcome: r.outcome,
+            excluded: Number(r.excluded) === 1,
+            exclusionReasons: reasons,
+          };
+        });
+
+        signalsByTrack[track] = res;
+      }
+    }
+
+    // 5. Sync Telemetry
+    const syncSamples: number[] = [];
+    if (hasTable('sync_telemetry_1m')) {
+      const rows1m = db
+        .prepare(`SELECT samples_ms_json FROM sync_telemetry_1m`)
+        .all() as Array<{ samples_ms_json: string }>;
+      for (const r of rows1m) {
+        try {
+          const arr = JSON.parse(r.samples_ms_json) as number[];
+          for (let i = 0; i < arr.length; i++) syncSamples.push(arr[i]!);
+        } catch {
+          // ignore malformed
+        }
+      }
+    }
+    if (hasTable('sync_telemetry')) {
+      const legacy = db.prepare(`SELECT sync_lag_ms FROM sync_telemetry`).all() as Array<{
+        sync_lag_ms: number;
+      }>;
+      for (const r of legacy) syncSamples.push(Number(r.sync_lag_ms));
+    }
+
+    const syncP50Ms = syncSamples.length > 0 ? quantile(syncSamples, 0.5) : null;
+    const syncP95Ms = syncSamples.length > 0 ? quantile(syncSamples, 0.95) : null;
+    const syncP99Ms = syncSamples.length > 0 ? quantile(syncSamples, 0.99) : null;
+
+    // 6. Kill switches with 3-level semantic status (ok / warn / kill / pending)
+    const kCfg = STRATEGY_SPEC_V2_1.decisionGates.kill;
+    const primaryTrack = signalsByTrack.PRIMARY_500MS!;
+    const primaryEvBoot = bootstrapMean(
+      primaryFilledPnls,
+      replicates,
+      STRATEGY_SPEC_V2_1.decisionGates.bootstrapSeed + 101,
+    );
+    const m5Boot = bootstrapMean(
+      primaryM5Gross,
+      replicates,
+      STRATEGY_SPEC_V2_1.decisionGates.bootstrapSeed + 103,
+    );
+    const m15Boot = bootstrapMean(
+      primaryM15Gross,
+      replicates,
+      STRATEGY_SPEC_V2_1.decisionGates.bootstrapSeed + 104,
+    );
+
+    const k1Kill =
+      elapsedDays >= kCfg.calibrationMinDays &&
+      calEval.roundCount > 0 &&
+      calEval.deltaLogLoss.ciLow > 0;
+    const k1Warn =
+      !k1Kill &&
+      calEval.roundCount > 0 &&
+      (calEval.deltaLogLoss.estimate > 0 ||
+        (elapsedDays >= 3 && calEval.deltaLogLoss.ciLow > -0.004));
+    const k1Status: SemanticStatus =
+      calEval.roundCount === 0 ? 'pending' : k1Kill ? 'kill' : k1Warn ? 'warn' : 'ok';
+
+    const k2Kill =
+      primaryFilledPnls.length >= kCfg.markoutFastKillMinTrades &&
+      ((Number.isFinite(m15Boot.ciHigh) && m15Boot.ciHigh < 0) ||
+        (Number.isFinite(m5Boot.ciHigh) && m5Boot.ciHigh < 0));
+    const k2Warn =
+      !k2Kill &&
+      primaryM5Gross.length >= 15 &&
+      ((Number.isFinite(m5Boot.estimate) && m5Boot.estimate < 0) ||
+        (Number.isFinite(m15Boot.estimate) && m15Boot.estimate < 0));
+    const k2Status: SemanticStatus =
+      primaryM5Gross.length === 0 ? 'pending' : k2Kill ? 'kill' : k2Warn ? 'warn' : 'ok';
+
+    const k3Kill =
+      elapsedDays >= kCfg.gammaMinDays &&
+      gammaFit.trainRounds > 0 &&
+      gammaFit.gammaProbGt010 < kCfg.gammaMinProb;
+    const k3Warn =
+      !k3Kill &&
+      gammaFit.trainRounds > 0 &&
+      (gammaFit.gammaProbGt010 < 0.25 || gammaFit.gammaHatUnconstrained < 0.15);
+    const k3Status: SemanticStatus =
+      gammaFit.trainRounds === 0 ? 'pending' : k3Kill ? 'kill' : k3Warn ? 'warn' : 'ok';
+
+    const k4Kill =
+      primaryFilledPnls.length >= kCfg.evMinTrades &&
+      primaryEvBoot.probPositive < kCfg.evMinProb;
+    const k4Warn =
+      !k4Kill &&
+      primaryFilledPnls.length >= 20 &&
+      primaryEvBoot.probPositive < 0.25;
+    const k4Status: SemanticStatus =
+      primaryFilledPnls.length === 0 ? 'pending' : k4Kill ? 'kill' : k4Warn ? 'warn' : 'ok';
+
+    const k5Kill =
+      elapsedDays >= kCfg.triggersMinDays &&
+      primaryTrack.triggerCount < kCfg.triggersMinCount;
+    const expectedPacePerDay = kCfg.triggersMinCount / kCfg.triggersMinDays;
+    const k5Warn =
+      !k5Kill &&
+      elapsedDays >= 3 &&
+      primaryTrack.triggerCount / elapsedDays < expectedPacePerDay * 1.15;
+    const k5Status: SemanticStatus =
+      elapsedDays === 0 ? 'pending' : k5Kill ? 'kill' : k5Warn ? 'warn' : 'ok';
+
+    const k6Kill =
+      syncSamples.length >= 100 && syncP95Ms !== null && syncP95Ms > kCfg.syncP95MaxMs;
+    const k6Warn = !k6Kill && syncP95Ms !== null && syncP95Ms > kCfg.syncP95MaxMs * 0.7;
+    const k6Status: SemanticStatus =
+      syncP95Ms === null ? 'pending' : k6Kill ? 'kill' : k6Warn ? 'warn' : 'ok';
+
+    const killSwitches: DashboardKillSwitch[] = [
+      {
+        id: 'K1_CALIBRATION_LL',
+        shortName: 'K1 校准劣化',
+        rule: '5天后 ΔLL 95% CI下界 > 0',
+        status: k1Status,
+        valueText:
+          calEval.roundCount > 0 ? calEval.deltaLogLoss.estimate.toFixed(5) : '—',
+        thresholdText: 'CI下界 ≤ 0',
+        detail:
+          calEval.roundCount > 0
+            ? `${elapsedDays}d | CI [${calEval.deltaLogLoss.ciLow.toFixed(4)}, ${calEval.deltaLogLoss.ciHigh.toFixed(4)}]`
+            : '暂无已结算校准轮次',
+      },
+      {
+        id: 'K2_MARKOUT_FAST_KILL',
+        shortName: 'K2 Markout快杀',
+        rule: '80笔成交 5s/15s CI上界 < 0',
+        status: k2Status,
+        valueText:
+          Number.isFinite(m5Boot.estimate)
+            ? `${(m5Boot.estimate * 100).toFixed(2)}¢`
+            : `${primaryFilledPnls.length}/80`,
+        thresholdText: 'CI上界 ≥ 0',
+        detail:
+          primaryM5Gross.length > 0
+            ? `成交 ${primaryFilledPnls.length}/80 | m5 CI上=${m5Boot.ciHigh.toFixed(4)}`
+            : `成交 ${primaryFilledPnls.length}/80`,
+      },
+      {
+        id: 'K3_GAMMA_COLLAPSE',
+        shortName: 'K3 γ后验坍缩',
+        rule: '14天 P(γ>0.10) < 10%',
+        status: k3Status,
+        valueText:
+          gammaFit.trainRounds > 0
+            ? `${(gammaFit.gammaProbGt010 * 100).toFixed(1)}%`
+            : '—',
+        thresholdText: '≥ 10%',
+        detail:
+          gammaFit.trainRounds > 0
+            ? `${elapsedDays}/14d | γ=${gammaFit.gammaHatUnconstrained.toFixed(3)} ± ${gammaFit.gammaSe.toFixed(3)}`
+            : '暂无校准轮次',
+      },
+      {
+        id: 'K4_EV_COLLAPSE',
+        shortName: 'K4 EV坍缩',
+        rule: '150笔 P(EV>0) < 10%',
+        status: k4Status,
+        valueText:
+          primaryFilledPnls.length > 0
+            ? `${(primaryEvBoot.probPositive * 100).toFixed(1)}%`
+            : '—',
+        thresholdText: '≥ 10%',
+        detail:
+          primaryFilledPnls.length > 0
+            ? `成交 ${primaryFilledPnls.length}/150 | EV=${primaryEvBoot.estimate.toFixed(4)}`
+            : '暂无已结算成交',
+      },
+      {
+        id: 'K5_LOW_TRIGGERS',
+        shortName: 'K5 低触发频次',
+        rule: '14天主轨触发 < 30',
+        status: k5Status,
+        valueText: `${primaryTrack.triggerCount}`,
+        thresholdText: '≥ 30 / 14d',
+        detail: `${elapsedDays}/14d | 触发 ${primaryTrack.triggerCount} 笔`,
+      },
+      {
+        id: 'K6_SYNC_P95',
+        shortName: 'K6 同步延迟',
+        rule: '同步 P95 > 2000ms',
+        status: k6Status,
+        valueText: syncP95Ms !== null ? `${syncP95Ms.toFixed(0)}ms` : '—',
+        thresholdText: '≤ 2000ms',
+        detail: `样本 n=${syncSamples.length} | P50=${syncP50Ms !== null ? `${syncP50Ms.toFixed(0)}ms` : '—'}`,
+      },
+    ];
+
+    const anyKill = killSwitches.some((k) => k.status === 'kill');
+    const pCfg = STRATEGY_SPEC_V2_1.decisionGates.canaryPromotion;
+    const shadow800 = signalsByTrack.SHADOW_LAT_800MS!;
+    const shadow800Ev =
+      shadow800.filledCount > 0 ? shadow800.cumulativePnl / shadow800.filledCount : null;
+    const allPromote =
+      !anyKill &&
+      elapsedDays >= pCfg.minDays &&
+      primaryFilledPnls.length >= pCfg.minFilledTrades &&
+      primaryEvBoot.probPositive >= pCfg.minEvPositiveProb &&
+      Number.isFinite(m5Boot.estimate) &&
+      m5Boot.estimate > 0 &&
+      Number.isFinite(m15Boot.estimate) &&
+      m15Boot.estimate > 0 &&
+      shadow800Ev !== null &&
+      shadow800Ev > pCfg.minShadow800msEv &&
+      gammaFit.gammaHatUnconstrained > pCfg.minGamma;
+
+    const hasData =
+      Boolean(liveRow) ||
+      calRows.length > 0 ||
+      primaryTrack.triggerCount > 0 ||
+      syncSamples.length > 0;
+
+    const verdict: DashboardCalibration['verdict'] = !hasData
+      ? 'NO_DATA'
+      : anyKill
+        ? 'KILL'
+        : allPromote
+          ? 'PROMOTE_CANARY'
+          : 'CONTINUE_PAPER';
+
+    const gammaStatus: SemanticStatus =
+      gammaFit.trainRounds === 0
+        ? 'pending'
+        : k3Kill
+          ? 'kill'
+          : gammaFit.gammaHatUnconstrained < 0.15 || gammaFit.gammaProbGt010 < 0.25
+            ? 'warn'
+            : 'ok';
+
+    // Breaker health summary
+    const hardBreakers = breakerFlags.filter(
+      (f) => f === 'BASIS_DEVIATION_BREAKER' || f === 'PERP_SPOT_SPREAD_BREAKER',
+    );
+    const warnBreakers = breakerFlags.filter(
+      (f) => f === 'BASIS_DEVIATION_BOUNDARY_WARN' || f === 'COLD_START',
+    );
+    let breakerStatus: SemanticStatus = 'pending';
+    let breakerLabel = '无数据';
+    if (liveRow) {
+      if (hardBreakers.length > 0) {
+        breakerStatus = 'kill';
+        breakerLabel = hardBreakers.join(', ');
+      } else if (warnBreakers.length > 0) {
+        breakerStatus = 'warn';
+        breakerLabel = warnBreakers.includes('COLD_START') ? '冷启动保护' : '基差提示';
+      } else {
+        breakerStatus = 'ok';
+        breakerLabel = '正常';
+      }
+    }
+
+    return {
+      serverTimeMs: nowMs,
+      hasData,
+      dbReadable: true,
+      dbError: null,
+      topBar,
+      signalsByTrack,
+      calibration: {
+        gamma: gammaFit.trainRounds > 0 ? gammaFit.gammaHatUnconstrained : null,
+        gammaFrozen: gammaFit.trainRounds > 0 ? gammaFit.gammaFrozen : null,
+        gammaSe: gammaFit.trainRounds > 0 ? gammaFit.gammaSe : null,
+        gammaProbGt010: gammaFit.trainRounds > 0 ? gammaFit.gammaProbGt010 : null,
+        gammaStatus,
+        alpha: gammaFit.trainRounds > 0 ? gammaFit.alphaHat : null,
+        alphaSe: gammaFit.trainRounds > 0 ? gammaFit.alphaSe : null,
+        modelLogLoss: safeFinite(calEval.modelLogLoss),
+        marketLogLoss: safeFinite(calEval.marketLogLoss),
+        deltaLogLoss: safeFinite(calEval.deltaLogLoss.estimate),
+        deltaLogLossCiLow: safeFinite(calEval.deltaLogLoss.ciLow),
+        deltaLogLossCiHigh: safeFinite(calEval.deltaLogLoss.ciHigh),
+        modelBrier: safeFinite(calEval.modelBrier),
+        marketBrier: safeFinite(calEval.marketBrier),
+        deltaBrier: safeFinite(calEval.deltaBrier.estimate),
+        roundCount: calEval.roundCount,
+        snapshotCount: calEval.snapshotCount,
+        elapsedDays,
+        flatPayoutPrimary,
+        verdict,
+        calibrationBins,
+        byTau: calEval.byTau.map((t) => ({
+          targetTauSec: t.targetTauSec,
+          snapshotCount: t.snapshotCount,
+          modelLogLoss: t.modelLogLoss,
+          marketLogLoss: t.marketLogLoss,
+          deltaLogLoss: t.deltaLogLoss,
+        })),
+        killSwitches,
+      },
+      health: {
+        paperAlive,
+        uptimeSec,
+        processStartedAtMs,
+        syncP50Ms,
+        syncP95Ms,
+        syncP99Ms,
+        syncSampleCount: syncSamples.length,
+        syncStatus: k6Status,
+        wsReconnectCount,
+        predictWsReconnects,
+        binanceWsReconnects,
+        breakerStatus,
+        breakerLabel,
+        breakerFlags,
+        logSizeBytes,
+        dbSizeBytes,
+        specVersion,
+        specHash,
+      },
+    };
+  } catch (err) {
+    return buildEmptyPayload(
+      nowMs,
+      false,
+      err instanceof Error ? err.message : String(err),
+      dbSizeBytes,
+      logSizeBytes,
+    );
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // ignore close errors
+    }
+  }
+}

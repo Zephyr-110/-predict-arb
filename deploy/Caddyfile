@@ -1,0 +1,20 @@
+# Predict.fun 5m Strategy Read-Only Dashboard — Caddy Reverse Proxy
+# Domain: predict-arb.zephyr110.com (automatic Let's Encrypt HTTPS)
+
+predict-arb.zephyr110.com {
+    encode zstd gzip
+
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Frame-Options "DENY"
+        X-Content-Type-Options "nosniff"
+        Referrer-Policy "no-referrer"
+    }
+
+    # Strictly read-only dashboard server (never touches paper daemon)
+    reverse_proxy 127.0.0.1:8787 {
+        health_uri /api/health
+        health_interval 15s
+        health_timeout 3s
+    }
+}

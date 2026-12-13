@@ -1,5 +1,8 @@
 # Dependencies & caches
 node_modules/
+dashboard/node_modules/
+dashboard/dist/
+*.tsbuildinfo
 .npm/
 .pnpm-store/
 

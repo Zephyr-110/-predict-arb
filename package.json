@@ -12,6 +12,9 @@
     "paper": "node src/scripts/paper.ts",
     "evaluate": "node src/scripts/evaluate.ts",
     "simulate": "node src/scripts/simulate.ts",
+    "dashboard": "node src/scripts/dashboard.ts",
+    "dashboard:build": "npm --prefix dashboard run build",
+    "dashboard:dev": "npm --prefix dashboard run dev",
     "test": "node --test tests/*.test.ts"
   }
 }

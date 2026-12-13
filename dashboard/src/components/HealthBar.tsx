@@ -1,0 +1,82 @@
+import type { DashboardHealth } from '../types.ts';
+import { fmtBytes, fmtDuration } from '../utils/format.ts';
+
+interface HealthBarProps {
+  health: DashboardHealth;
+  lastUpdatedAt: number | null;
+}
+
+export function HealthBar({ health, lastUpdatedAt }: HealthBarProps) {
+  const uptimeStatus = health.paperAlive ? 'ok' : 'pending';
+  const reconnectStatus =
+    health.wsReconnectCount === null
+      ? 'pending'
+      : health.wsReconnectCount === 0
+        ? 'ok'
+        : health.wsReconnectCount >= 10
+          ? 'warn'
+          : 'ok';
+
+  return (
+    <footer className="health-bar surface" aria-label="系统健康账">
+      <div className="health-item">
+        <span className="metric-label">进程运行时长</span>
+        <span className="health-val mono">
+          <span className={`dot is-${uptimeStatus}`} />
+          {health.paperAlive ? fmtDuration(health.uptimeSec) : '纸盘未运行'}
+        </span>
+      </div>
+
+      <div className="health-item">
+        <span className="metric-label">同步延迟 P95</span>
+        <span className="health-val mono">
+          <span className={`dot is-${health.syncStatus}`} />
+          {health.syncP95Ms !== null ? `${health.syncP95Ms.toFixed(0)} ms` : '—'}
+          {health.syncP50Ms !== null && (
+            <span className="dim"> (P50 {health.syncP50Ms.toFixed(0)})</span>
+          )}
+        </span>
+      </div>
+
+      <div className="health-item">
+        <span className="metric-label">WS 重连次数</span>
+        <span className="health-val mono">
+          <span className={`dot is-${reconnectStatus}`} />
+          {health.wsReconnectCount !== null ? health.wsReconnectCount : '—'}
+          {health.predictWsReconnects !== null && health.binanceWsReconnects !== null && (
+            <span className="dim">
+              {' '}
+              (P:{health.predictWsReconnects} / B:{health.binanceWsReconnects})
+            </span>
+          )}
+        </span>
+      </div>
+
+      <div className="health-item">
+        <span className="metric-label">熔断状态</span>
+        <span className="health-val mono">
+          <span className={`dot is-${health.breakerStatus}`} />
+          {health.breakerLabel}
+        </span>
+      </div>
+
+      <div className="health-item">
+        <span className="metric-label">日志大小</span>
+        <span className="health-val mono">{fmtBytes(health.logSizeBytes)}</span>
+      </div>
+
+      <div className="health-item">
+        <span className="metric-label">数据库大小</span>
+        <span className="health-val mono">
+          {fmtBytes(health.dbSizeBytes)}
+          {lastUpdatedAt && (
+            <span className="dim">
+              {' '}
+              · {new Date(lastUpdatedAt).toLocaleTimeString('zh-CN', { hour12: false })}
+            </span>
+          )}
+        </span>
+      </div>
+    </footer>
+  );
+}

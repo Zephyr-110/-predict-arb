@@ -1,0 +1,18 @@
+[Unit]
+Description=Predict.fun 5m Strategy v2.2-prelaunch Paper Daemon (Writer)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/predict-arb
+EnvironmentFile=/opt/predict-arb/.env
+ExecStart=/usr/bin/env node /opt/predict-arb/src/scripts/paper.ts
+Restart=always
+RestartSec=5
+MemoryMax=512M
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

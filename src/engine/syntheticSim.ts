@@ -46,6 +46,8 @@ export function runSyntheticSimulation(
 
   const engine = new PaperTradingEngine(store, {
     oracleMode: 'LIVE_STREAM',
+    persistLiveState: false,
+    processStartedAtMs: startEpochMs,
     hooks: {
       onUtcDayRollover(newUtcDay, nowMs) {
         const res = runDailyWalkForwardFreeze(store, newUtcDay, nowMs);
@@ -234,6 +236,7 @@ export function runSyntheticSimulation(
     }
   }
 
+  engine.writeLiveStateSnapshot(startEpochMs + options.days * 86_400_000);
   store.flushSyncTelemetry();
   return { totalRounds, daysSimulated: options.days };
 }

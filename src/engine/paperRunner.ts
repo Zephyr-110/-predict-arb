@@ -132,6 +132,8 @@ export class PaperTradingEngine {
 
   private readonly store: StrategyStore;
   private readonly flatPayoutPrimary: number;
+  private readonly persistLiveState: boolean;
+  private readonly processStartedAtMs: number;
   private readonly hooks: PaperEngineHooks;
 
   private activeRound: ActiveRoundContext | null = null;
@@ -140,6 +142,8 @@ export class PaperTradingEngine {
   private lastSpotRecvMs: number | null = null;
   private binanceClockOffsetMs: number | null = null;
   private predictClockOffsetMs: number | null = null;
+  private predictWsReconnects = 0;
+  private binanceWsReconnects = 0;
   private lastUtcDay: string | null = null;
 
   private fusionParams: FusionParams = createPriorFusionParams();
@@ -154,12 +158,16 @@ export class PaperTradingEngine {
     options?: {
       flatPayoutPrimary?: number;
       oracleMode?: OracleMode;
+      persistLiveState?: boolean;
+      processStartedAtMs?: number;
       hooks?: PaperEngineHooks;
     },
   ) {
     this.store = store;
     this.flatPayoutPrimary = options?.flatPayoutPrimary ?? store.flatPayoutPrimary;
     this.oracleMode = options?.oracleMode ?? 'LIVE_STREAM';
+    this.persistLiveState = options?.persistLiveState ?? true;
+    this.processStartedAtMs = options?.processStartedAtMs ?? Date.now();
     this.hooks = options?.hooks ?? {};
 
     const saved = this.store.getLatestDailyParams();
@@ -189,6 +197,72 @@ export class PaperTradingEngine {
 
   public getBinanceClockOffsetMs(): number | null {
     return this.binanceClockOffsetMs;
+  }
+
+  public recordWsReconnect(source: 'predict' | 'binance'): void {
+    if (source === 'predict') this.predictWsReconnects++;
+    else this.binanceWsReconnects++;
+  }
+
+  public writeLiveStateSnapshot(nowMs: number): void {
+    const round = this.activeRound;
+    const book = round ? this.bookBuffer.getLatest(round.marketId) : null;
+    const vol = this.volatility.getSnapshot();
+    const basisState = this.basis.getState();
+    const spotPrice = vol.lastSpotPrice;
+    const st = spotPrice !== null ? this.basis.estimateSt(spotPrice) : null;
+    const breakers =
+      spotPrice !== null
+        ? this.basis.evaluateBreakers(spotPrice, this.lastPerpPrice)
+        : null;
+
+    const breakerFlags: string[] = [];
+    if (breakers?.basisDeviationTripped) {
+      breakerFlags.push(
+        this.oracleMode === 'BOUNDARY'
+          ? 'BASIS_DEVIATION_BOUNDARY_WARN'
+          : 'BASIS_DEVIATION_BREAKER',
+      );
+    }
+    if (breakers?.perpSpotTripped) breakerFlags.push('PERP_SPOT_SPREAD_BREAKER');
+    if (vol.coldStart) breakerFlags.push('COLD_START');
+
+    const remainingSec = round ? Math.max(0, (round.endsAtMs - nowMs) / 1000) : null;
+    const distanceBps =
+      round && st !== null && round.s0 > 0 ? Math.log(st / round.s0) * 1e4 : null;
+
+    this.store.upsertLiveState({
+      updatedAtMs: nowMs,
+      processStartedAtMs: this.processStartedAtMs,
+      roundId: round?.roundId ?? null,
+      marketId: round?.marketId ?? null,
+      symbol: round?.symbol ?? null,
+      startsAtMs: round?.startsAtMs ?? null,
+      endsAtMs: round?.endsAtMs ?? null,
+      remainingSec,
+      s0: round?.s0 ?? null,
+      spotPrice,
+      st,
+      distanceBps,
+      upAsk: book?.up.bestAsk ?? null,
+      dnAsk: book?.down.bestAsk ?? null,
+      upBid: book?.up.bestBid ?? null,
+      dnBid: book?.down.bestBid ?? null,
+      spread: book?.up.spread ?? null,
+      sigmaFast: vol.fastReturnCount > 0 ? vol.sigmaFast : null,
+      sigmaSlow: vol.slowReturnCount > 0 ? vol.sigmaSlow : null,
+      sigmaEff: vol.sigmaEff,
+      basisEwmaBps: basisState.initialized ? basisState.basisEwma * 1e4 : null,
+      basisDevBps: basisState.initialized ? basisState.basisDevBps : null,
+      perpSpotSpreadBps: breakers?.perpSpotSpreadBps ?? null,
+      coldStart: vol.coldStart,
+      coldStartMinutes: vol.slowReturnCount,
+      breakerFlags,
+      wsReconnectCount: this.predictWsReconnects + this.binanceWsReconnects,
+      predictWsReconnects: this.predictWsReconnects,
+      binanceWsReconnects: this.binanceWsReconnects,
+      oracleMode: this.oracleMode,
+    });
   }
 
   public setFrozenParams(params: {
@@ -351,6 +425,10 @@ export class PaperTradingEngine {
     this.lastUtcDay = currentDay;
 
     this.processPendingExecutions(nowMs);
+
+    if (this.persistLiveState) {
+      this.writeLiveStateSnapshot(nowMs);
+    }
 
     const round = this.activeRound;
     if (!round) return;

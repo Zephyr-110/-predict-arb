@@ -119,6 +119,7 @@ async function main(): Promise<void> {
     engine.onPerpPrice(ev.price);
   });
   binance.on('reconnect', ({ stream, reason, attempt }) => {
+    engine.recordWsReconnect('binance');
     console.warn(`[BINANCE:${stream}] Watchdog/reconnect triggered (reason=${reason}, attempt=${attempt})`);
   });
   binance.on('error', ({ stream, error }) => {
@@ -132,6 +133,7 @@ async function main(): Promise<void> {
     engine.setPredictClockOffsetMs(predictWs.getClockOffsetMs());
   });
   predictWs.on('reconnectScheduled', ({ reason, attempt }) => {
+    engine.recordWsReconnect('predict');
     console.warn(`[PREDICT-WS] Reconnect scheduled (reason=${reason}, attempt=${attempt})`);
   });
   // P0-3: On reconnect, wipe stale book cache and REST-align active orderbooks

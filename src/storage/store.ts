@@ -221,6 +221,39 @@ export interface ResolvedTradeRow {
   pnlPrimary: number | null;
 }
 
+export interface LiveStateRecord {
+  updatedAtMs: number;
+  processStartedAtMs: number;
+  roundId: string | null;
+  marketId: string | null;
+  symbol: string | null;
+  startsAtMs: number | null;
+  endsAtMs: number | null;
+  remainingSec: number | null;
+  s0: number | null;
+  spotPrice: number | null;
+  st: number | null;
+  distanceBps: number | null;
+  upAsk: number | null;
+  dnAsk: number | null;
+  upBid: number | null;
+  dnBid: number | null;
+  spread: number | null;
+  sigmaFast: number | null;
+  sigmaSlow: number | null;
+  sigmaEff: number | null;
+  basisEwmaBps: number | null;
+  basisDevBps: number | null;
+  perpSpotSpreadBps: number | null;
+  coldStart: boolean;
+  coldStartMinutes: number;
+  breakerFlags: string[];
+  wsReconnectCount: number;
+  predictWsReconnects: number;
+  binanceWsReconnects: number;
+  oracleMode: string;
+}
+
 export interface SyncTelemetrySample {
   tsMs: number;
   utcDay: string;
@@ -273,6 +306,7 @@ export class StrategyStore {
   private stmtUpdateMarkout5!: StatementSync;
   private stmtUpdateMarkout15!: StatementSync;
   private stmtUpsertSync1m!: StatementSync;
+  private stmtUpsertLiveState!: StatementSync;
   private stmtSaveDailyParams!: StatementSync;
 
   constructor(
@@ -474,6 +508,40 @@ export class StrategyStore {
         samples_ms_json TEXT NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS live_state (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        updated_at_ms INTEGER NOT NULL,
+        process_started_at_ms INTEGER NOT NULL,
+        round_id TEXT,
+        market_id TEXT,
+        symbol TEXT,
+        starts_at_ms INTEGER,
+        ends_at_ms INTEGER,
+        remaining_sec REAL,
+        s0 REAL,
+        spot_price REAL,
+        st REAL,
+        distance_bps REAL,
+        up_ask REAL,
+        dn_ask REAL,
+        up_bid REAL,
+        dn_bid REAL,
+        spread REAL,
+        sigma_fast REAL,
+        sigma_slow REAL,
+        sigma_eff REAL,
+        basis_ewma_bps REAL,
+        basis_dev_bps REAL,
+        perp_spot_spread_bps REAL,
+        cold_start INTEGER NOT NULL,
+        cold_start_minutes INTEGER NOT NULL,
+        breaker_flags_json TEXT NOT NULL,
+        ws_reconnect_count INTEGER NOT NULL DEFAULT 0,
+        predict_ws_reconnects INTEGER NOT NULL DEFAULT 0,
+        binance_ws_reconnects INTEGER NOT NULL DEFAULT 0,
+        oracle_mode TEXT
+      );
+
       CREATE TABLE IF NOT EXISTS daily_params (
         utc_day TEXT PRIMARY KEY,
         frozen_at_ms INTEGER NOT NULL,
@@ -628,6 +696,28 @@ export class StrategyStore {
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
+    this.stmtUpsertLiveState = this.db.prepare(`
+      INSERT OR REPLACE INTO live_state (
+        id, updated_at_ms, process_started_at_ms,
+        round_id, market_id, symbol, starts_at_ms, ends_at_ms, remaining_sec,
+        s0, spot_price, st, distance_bps,
+        up_ask, dn_ask, up_bid, dn_bid, spread,
+        sigma_fast, sigma_slow, sigma_eff,
+        basis_ewma_bps, basis_dev_bps, perp_spot_spread_bps,
+        cold_start, cold_start_minutes, breaker_flags_json,
+        ws_reconnect_count, predict_ws_reconnects, binance_ws_reconnects, oracle_mode
+      ) VALUES (
+        1, ?, ?,
+        ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?,
+        ?, ?, ?, ?, ?,
+        ?, ?, ?,
+        ?, ?, ?,
+        ?, ?, ?,
+        ?, ?, ?, ?
+      )
+    `);
+
     this.stmtSaveDailyParams = this.db.prepare(`
       INSERT OR REPLACE INTO daily_params (
         utc_day, frozen_at_ms, alpha, gamma, gamma_se, gamma_prob_gt_010,
@@ -697,6 +787,41 @@ export class StrategyStore {
 
   public updateRoundS0(roundId: string, s0: number): void {
     this.stmtUpdateRoundS0.run(s0, roundId);
+  }
+
+  public upsertLiveState(state: LiveStateRecord): void {
+    this.stmtUpsertLiveState.run(
+      state.updatedAtMs,
+      state.processStartedAtMs,
+      state.roundId,
+      state.marketId,
+      state.symbol,
+      state.startsAtMs,
+      state.endsAtMs,
+      state.remainingSec,
+      state.s0,
+      state.spotPrice,
+      state.st,
+      state.distanceBps,
+      state.upAsk,
+      state.dnAsk,
+      state.upBid,
+      state.dnBid,
+      state.spread,
+      state.sigmaFast,
+      state.sigmaSlow,
+      state.sigmaEff,
+      state.basisEwmaBps,
+      state.basisDevBps,
+      state.perpSpotSpreadBps,
+      state.coldStart ? 1 : 0,
+      state.coldStartMinutes,
+      JSON.stringify(state.breakerFlags),
+      state.wsReconnectCount,
+      state.predictWsReconnects,
+      state.binanceWsReconnects,
+      state.oracleMode,
+    );
   }
 
   public insertCalibrationSnapshot(snap: CalibrationSnapshotRecord): void {
