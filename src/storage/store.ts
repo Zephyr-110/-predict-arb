@@ -337,7 +337,7 @@ export class StrategyStore {
       options?.flatPayoutPrimary ?? STRATEGY_SPEC_V2_1.execution.flatPayoutPrimaryDefault;
 
     this.db = new DatabaseSync(dbPath);
-    this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
+    this.db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
     this.initSchema();
     this.migrateSchema();
     this.prepareStatements();
@@ -369,6 +369,7 @@ export class StrategyStore {
         is_removal_locked INTEGER,
         price_feed_provider TEXT NOT NULL,
         resolved_at_ms INTEGER,
+        settlement_expired_at_ms INTEGER,
         utc_day TEXT NOT NULL
       );
 
@@ -604,6 +605,7 @@ export class StrategyStore {
     ensureColumns('rounds', [
       ['is_removal_locked', 'INTEGER'],
       ['settlement_basis_residual_bps', 'REAL'],
+      ['settlement_expired_at_ms', 'INTEGER'],
     ]);
     ensureColumns('trade_signals', [
       ['boundary_basis_warn', 'INTEGER NOT NULL DEFAULT 0'],
@@ -1305,6 +1307,66 @@ export class StrategyStore {
       .prepare(`SELECT DISTINCT utc_day FROM rounds ORDER BY utc_day ASC`)
       .all() as Array<{ utc_day: string }>;
     return rows.map((r) => String(r.utc_day));
+  }
+
+  /**
+   * Read unsettled rounds (`outcome IS NULL` and not previously marked expired) for startup recovery.
+   */
+  public getUnsettledRounds(symbol?: string): RoundRecord[] {
+    const sql = symbol
+      ? `SELECT round_id, market_id, symbol, starts_at_ms, ends_at_ms, s0,
+                fee_rate_bps, delay_ms, is_removal_locked, price_feed_provider, utc_day
+         FROM rounds
+         WHERE outcome IS NULL AND settlement_expired_at_ms IS NULL AND symbol = ?
+         ORDER BY ends_at_ms ASC`
+      : `SELECT round_id, market_id, symbol, starts_at_ms, ends_at_ms, s0,
+                fee_rate_bps, delay_ms, is_removal_locked, price_feed_provider, utc_day
+         FROM rounds
+         WHERE outcome IS NULL AND settlement_expired_at_ms IS NULL
+         ORDER BY ends_at_ms ASC`;
+
+    const rows = (symbol ? this.db.prepare(sql).all(symbol) : this.db.prepare(sql).all()) as Array<
+      Record<string, unknown>
+    >;
+
+    return rows.map((r) => ({
+      roundId: String(r.round_id),
+      marketId: String(r.market_id),
+      symbol: String(r.symbol),
+      startsAtMs: Number(r.starts_at_ms),
+      endsAtMs: Number(r.ends_at_ms),
+      s0: Number(r.s0),
+      feeRateBps: Number(r.fee_rate_bps),
+      delayMs: r.delay_ms === null ? null : Number(r.delay_ms),
+      isRemovalLocked:
+        r.is_removal_locked === null || r.is_removal_locked === undefined
+          ? null
+          : Number(r.is_removal_locked) === 1,
+      priceFeedProvider: String(r.price_feed_provider),
+      utcDay: String(r.utc_day),
+    }));
+  }
+
+  /**
+   * Mark a stale unsettled round (>24h past end) as settlement-expired so future restarts skip it
+   * cleanly without fabricating a fake `outcome`.
+   */
+  public markRoundSettlementExpired(roundId: string, expiredAtMs: number): void {
+    this.db
+      .prepare(
+        `UPDATE rounds SET settlement_expired_at_ms = ? WHERE round_id = ? AND outcome IS NULL`,
+      )
+      .run(expiredAtMs, roundId);
+  }
+
+  /**
+   * Check whether a round already has a finalized outcome (prevents duplicate settlement).
+   */
+  public isRoundSettled(roundId: string): boolean {
+    const row = this.db
+      .prepare(`SELECT outcome FROM rounds WHERE round_id = ?`)
+      .get(roundId) as { outcome: string | null } | undefined;
+    return row !== undefined && row.outcome !== null;
   }
 
   public close(): void {

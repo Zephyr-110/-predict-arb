@@ -13,8 +13,13 @@ import {
   SLIPPAGE_SHADOW_ABS_PRICE_CAP,
   type SlippageShadowInputSignal,
 } from '../src/analytics/slippageShadow.ts';
-import { readDashboardSnapshot } from '../src/dashboard/reader.ts';
-import { PaperTradingEngine } from '../src/engine/paperRunner.ts';
+import { parseL2AsksJson, readDashboardSnapshot } from '../src/dashboard/reader.ts';
+import { PaperTradingEngine, type ActiveRoundContext } from '../src/engine/paperRunner.ts';
+import {
+  pollUnsettledRounds,
+  recoverUnsettledRounds,
+  UNSETTLED_ROUND_MAX_AGE_MS,
+} from '../src/engine/settlementRecovery.ts';
 import { computeTakerFeePerShare, normalizeYesOrderbook } from '../src/math/orderbook.ts';
 import { createPriorFusionParams } from '../src/math/probability.ts';
 import { StrategyStore } from '../src/storage/store.ts';
@@ -298,9 +303,10 @@ describe('Offline Slippage Shadow & Fill Spot Price Regression Suite', () => {
       Math.abs((gC.evPerTrigger ?? 0) - (gA.evPerTrigger ?? 0) - (gC.incremental.evPerTrigger ?? 0)) <
         1e-12,
     );
-    // Incremental 5s & 15s markouts: mean of (markoutMid - shadowCostFill) over #2 and #3 (#5 has null mid)
-    const expM5 = ((0.74 - cost069) + (0.39 - costPartialMix)) / 2;
-    const expM15 = ((0.76 - cost069) + (0.38 - costPartialMix)) / 2;
+    // Incremental 5s & 15s markouts: incremental-share-weighted mean of (markoutMid - marginalCost)
+    // #2: extraShares = 1.0, marginalCost = cost069; #3: extraShares = 0.6, marginalCost = cost041 (NOT blended costPartialMix!)
+    const expM5 = (1.0 * (0.74 - cost069) + 0.6 * (0.39 - cost041)) / (1.0 + 0.6);
+    const expM15 = (1.0 * (0.76 - cost069) + 0.6 * (0.38 - cost041)) / (1.0 + 0.6);
     assert.equal(gC.incremental.markout5sCount, 2);
     assert.equal(gC.incremental.markout15sCount, 2);
     assert.ok(Math.abs((gC.incremental.markout5s ?? 0) - expM5) < 1e-12);
@@ -547,6 +553,324 @@ describe('Offline Slippage Shadow & Fill Spot Price Regression Suite', () => {
       const store2 = new StrategyStore(dbPath);
       store2.close();
     } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('Patch #1: Partial-fill baseline uses marginal incremental cost (not blended) and weights markout by incremental shares', () => {
+    const feeRate = 0.02;
+    // Order 1: Baseline A fills 0.4 @ 0.50 (cost = 0.51), Group C fills 1.0 (0.4 @ 0.50 + 0.6 @ 0.51 -> marginal cost = 0.5198, blended = 0.51588)
+    // Mid at 5s = 0.517 -> blended would falsely look positive (+0.112¢), marginal is strictly negative (-0.28¢)!
+    const cost051 = 0.51 + 0.02 * 0.49; // 0.5198
+    const cost061 = 0.61 + 0.02 * 0.39; // 0.6178
+
+    const singleReport = evaluateSlippageShadow(
+      [
+        {
+          signalId: 'partial_only',
+          track: 'PRIMARY_500MS',
+          side: 'UP',
+          t0Ask: 0.5,
+          pFinal: 0.58,
+          feeRate,
+          asksAtFill: [
+            [0.5, 0.4],
+            [0.51, 5],
+          ],
+          markout5sMid: 0.517,
+          markout15sMid: 0.515,
+          resolved: true,
+          outcome: 'UP',
+        },
+      ],
+      0.5,
+    );
+    const singleC = singleReport.groups.find((g) => g.id === 'C_MILD_1C')!;
+    assert.ok(Math.abs(singleC.incremental.extraShares - 0.6) < 1e-12);
+    assert.ok((singleC.incremental.markout5s ?? 0) < 0, 'marginal markout must be negative, not blended positive');
+    assert.ok(Math.abs((singleC.incremental.markout5s ?? 0) - (0.517 - cost051)) < 1e-12);
+    assert.ok(Math.abs((singleC.incremental.markout15s ?? 0) - (0.515 - cost051)) < 1e-12);
+
+    // Add Order 2 with extraShares = 0.2 (A filled 0.8 @ 0.60, C filled +0.2 @ 0.61, mid5s = 0.65 -> +3.22¢)
+    // Verify weighting by extraShares (0.6 vs 0.2), NOT unweighted 50/50!
+    const multiReport = evaluateSlippageShadow(
+      [
+        {
+          signalId: 'partial_1',
+          track: 'PRIMARY_500MS',
+          side: 'UP',
+          t0Ask: 0.5,
+          pFinal: 0.58,
+          feeRate,
+          asksAtFill: [
+            [0.5, 0.4],
+            [0.51, 5],
+          ],
+          markout5sMid: 0.517,
+          markout15sMid: 0.515,
+          resolved: true,
+          outcome: 'UP',
+        },
+        {
+          signalId: 'partial_2',
+          track: 'PRIMARY_500MS',
+          side: 'UP',
+          t0Ask: 0.6,
+          pFinal: 0.68,
+          feeRate,
+          asksAtFill: [
+            [0.6, 0.8],
+            [0.61, 5],
+          ],
+          markout5sMid: 0.65,
+          markout15sMid: 0.66,
+          resolved: true,
+          outcome: 'UP',
+        },
+      ],
+      0.5,
+    );
+    const multiC = multiReport.groups.find((g) => g.id === 'C_MILD_1C')!;
+    const expectedWeighted5s = (0.6 * (0.517 - cost051) + 0.2 * (0.65 - cost061)) / 0.8;
+    const expectedWeighted15s = (0.6 * (0.515 - cost051) + 0.2 * (0.66 - cost061)) / 0.8;
+    const unweighted5s = ((0.517 - cost051) + (0.65 - cost061)) / 2;
+    assert.ok(Math.abs((multiC.incremental.markout5s ?? 0) - expectedWeighted5s) < 1e-12);
+    assert.ok(Math.abs((multiC.incremental.markout15s ?? 0) - expectedWeighted15s) < 1e-12);
+    assert.ok(Math.abs((multiC.incremental.markout5s ?? 0) - unweighted5s) > 0.005);
+  });
+
+  it('Patch #2: parseL2AsksJson rejects prices >= 1 (e.g. [[1.0, 10]]) as invalid book into excludedNoL2', () => {
+    assert.equal(parseL2AsksJson('[[1.0, 10]]'), null);
+    assert.equal(parseL2AsksJson('[[1.25, 10], [0, 5], [-0.1, 2]]'), null);
+    assert.deepEqual(parseL2AsksJson('[[0.68, 5], [1.0, 10]]'), [[0.68, 5]]);
+    assert.deepEqual(parseL2AsksJson('[]'), []);
+
+    // End-to-end check through SQLite readDashboardSnapshot
+    const dir = mkdtempSync(join(tmpdir(), 'slip-dirty-l2-'));
+    const dbPath = join(dir, 'dirty.sqlite');
+    const store = new StrategyStore(dbPath);
+    try {
+      store.upsertRound({
+        roundId: 'r_dirty',
+        marketId: 'm_dirty',
+        symbol: 'BTCUSDT',
+        startsAtMs: 1000,
+        endsAtMs: 301_000,
+        s0: 100_000,
+        feeRateBps: 200,
+        delayMs: 150,
+        priceFeedProvider: 'CHAINLINK',
+        utcDay: '2026-12-14',
+      });
+      store.insertTradeSignal({
+        signalId: 'sig_dirty_l2',
+        roundId: 'r_dirty',
+        marketId: 'm_dirty',
+        utcDay: '2026-12-14',
+        track: 'PRIMARY_500MS',
+        isPrimary: true,
+        excluded: false,
+        exclusionReasons: [],
+        momentumTagged: false,
+        momentumBlocked: false,
+        spotRet10s: 0,
+        spotRet30s: 0,
+        edgeThreshold: 0.02,
+        latencyMs: 500,
+        bumpDelayMs: 150,
+        t0Ms: 150_000,
+        remainingSec: 150,
+        side: 'UP',
+        qShares: 1,
+        t0Bid: 0.67,
+        t0Ask: 0.68,
+        t0Mid: 0.675,
+        t0MStar: 0.675,
+        t0Spread: 0.01,
+        t0DepthUsd: 100,
+        t0VwapAsk: 0.68,
+        t0Cost0: 0.6864,
+        pFinal: 0.73,
+        netEdge: 0.0436,
+        deltaLogit: 0.2,
+        syncLagMs: 50,
+      });
+      store.updateTradeFill({
+        signalId: 'sig_dirty_l2',
+        fillAtMs: 150_500,
+        fillFraction: 0,
+        filledShares: 0,
+        vwapFill: null,
+        costFill: null,
+        costFillByLevel: null,
+        fillL2AsksJson: '[[1.0, 10]]',
+      });
+      store.resolveRound('r_dirty', 100_100, 'UP', 302_000);
+
+      const snap = readDashboardSnapshot({ dbPath, jsonlDir: join(dir, 'none') });
+      assert.equal(snap.slippageShadow.totalPrimaryTriggers, 1);
+      assert.equal(snap.slippageShadow.eligibleTriggerCount, 0);
+      assert.equal(snap.slippageShadow.excludedNoL2, 1);
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('Patch #3 & #4: Store sets PRAGMA busy_timeout=5000; startup recovers unsettled rounds within 24h, skips settled, and marks >24h expired once', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'slip-recover-'));
+    const dbPath = join(dir, 'recover.sqlite');
+    const store = new StrategyStore(dbPath);
+    try {
+      // Patch #4: Verify PRAGMA busy_timeout = 5000
+      const bt = store.db.prepare('PRAGMA busy_timeout').get() as { timeout: number };
+      assert.equal(bt.timeout, 5000);
+
+      const nowMs = Date.UTC(2026, 11, 14, 12, 0, 0);
+
+      // Round 1: Already settled -> must NOT be recovered or double-settled
+      store.upsertRound({
+        roundId: 'r_settled',
+        marketId: 'm_settled',
+        symbol: 'BTCUSDT',
+        startsAtMs: nowMs - 600_000,
+        endsAtMs: nowMs - 300_000,
+        s0: 100_000,
+        feeRateBps: 200,
+        delayMs: 150,
+        priceFeedProvider: 'CHAINLINK',
+        utcDay: '2026-12-14',
+      });
+      store.resolveRound('r_settled', 100_050, 'UP', nowMs - 295_000);
+
+      // Round 2: Unsettled, ended 5 minutes ago (< 24h) -> MUST recover & settle via poller
+      store.upsertRound({
+        roundId: 'r_recent_unsettled',
+        marketId: 'm_recent',
+        symbol: 'BTCUSDT',
+        startsAtMs: nowMs - 600_000,
+        endsAtMs: nowMs - 300_000,
+        s0: 100_000,
+        feeRateBps: 200,
+        delayMs: 150,
+        priceFeedProvider: 'CHAINLINK',
+        utcDay: '2026-12-14',
+      });
+
+      // Round 3: Unsettled, ended 25 hours ago (> 24h) -> MUST mark expired, log, and skip
+      store.upsertRound({
+        roundId: 'r_too_old',
+        marketId: 'm_old',
+        symbol: 'BTCUSDT',
+        startsAtMs: nowMs - UNSETTLED_ROUND_MAX_AGE_MS - 3_900_000,
+        endsAtMs: nowMs - UNSETTLED_ROUND_MAX_AGE_MS - 3_600_000,
+        s0: 99_000,
+        feeRateBps: 200,
+        delayMs: 150,
+        priceFeedProvider: 'CHAINLINK',
+        utcDay: '2026-12-13',
+      });
+
+      const logs: { info: string[]; warn: string[]; error: string[] } = {
+        info: [],
+        warn: [],
+        error: [],
+      };
+      const logger = {
+        info: (m: string) => logs.info.push(m),
+        warn: (m: string) => logs.warn.push(m),
+        error: (m: string) => logs.error.push(m),
+      };
+
+      const unresolved = new Map<string, ActiveRoundContext>();
+      const rec1 = recoverUnsettledRounds({
+        store,
+        targetSymbol: 'BTCUSDT',
+        nowMs,
+        unresolvedRounds: unresolved,
+        logger,
+      });
+
+      assert.deepEqual(rec1.recoveredRoundIds, ['r_recent_unsettled']);
+      assert.deepEqual(rec1.expiredRoundIds, ['r_too_old']);
+      assert.equal(unresolved.size, 1);
+      assert.ok(unresolved.has('r_recent_unsettled'));
+      assert.equal(logs.warn.length, 1);
+      assert.ok(logs.warn[0]!.includes('r_too_old'));
+
+      // Verify expired round has settlement_expired_at_ms set AND outcome remains NULL (no fake outcome!)
+      const oldRow = store.db
+        .prepare(`SELECT outcome, settlement_expired_at_ms FROM rounds WHERE round_id = 'r_too_old'`)
+        .get() as { outcome: string | null; settlement_expired_at_ms: number | null };
+      assert.equal(oldRow.outcome, null);
+      assert.equal(oldRow.settlement_expired_at_ms, nowMs);
+
+      // Simulate second restart: expired round MUST NOT be re-loaded or re-logged!
+      const rec2 = recoverUnsettledRounds({
+        store,
+        targetSymbol: 'BTCUSDT',
+        nowMs: nowMs + 60_000,
+        unresolvedRounds: new Map(),
+        logger,
+      });
+      assert.deepEqual(rec2.expiredRoundIds, []);
+      assert.deepEqual(rec2.recoveredRoundIds, ['r_recent_unsettled']);
+      assert.equal(logs.warn.length, 1);
+
+      // Poll settlement for recovered round (and verify already-settled round cannot be double-settled)
+      const resolvedCalls: string[] = [];
+      const poll1 = await pollUnsettledRounds({
+        store,
+        unresolvedRounds: unresolved,
+        nowMs,
+        fetchMarket: async (marketId) => {
+          assert.equal(marketId, 'm_recent');
+          return { variantData: { endPrice: 100_120 } };
+        },
+        onResolved: (roundId, _r, endPrice, outcome, resolvedAtMs) => {
+          resolvedCalls.push(roundId);
+          store.resolveRound(roundId, endPrice, outcome, resolvedAtMs);
+        },
+        logger,
+      });
+      assert.deepEqual(poll1.settledRoundIds, ['r_recent_unsettled']);
+      assert.deepEqual(resolvedCalls, ['r_recent_unsettled']);
+      assert.equal(unresolved.size, 0);
+      assert.equal(store.isRoundSettled('r_recent_unsettled'), true);
+
+      // Even if a settled round were somehow re-queued, poller skips it without fetching or re-settling
+      unresolved.set('r_settled', {
+        roundId: 'r_settled',
+        marketId: 'm_settled',
+        symbol: 'BTCUSDT',
+        startsAtMs: nowMs - 600_000,
+        endsAtMs: nowMs - 300_000,
+        s0: 100_000,
+        feeRateBps: 200,
+        delayMs: 150,
+        priceFeedProvider: 'CHAINLINK',
+        tradingOpen: false,
+      });
+      let fetchedCount = 0;
+      const poll2 = await pollUnsettledRounds({
+        store,
+        unresolvedRounds: unresolved,
+        nowMs,
+        fetchMarket: async () => {
+          fetchedCount++;
+          return { variantData: { endPrice: 100_050 } };
+        },
+        onResolved: () => {
+          resolvedCalls.push('SHOULD_NOT_HAPPEN');
+        },
+        logger,
+      });
+      assert.deepEqual(poll2.skippedSettledIds, ['r_settled']);
+      assert.equal(fetchedCount, 0);
+      assert.deepEqual(resolvedCalls, ['r_recent_unsettled']);
+      assert.equal(unresolved.size, 0);
+    } finally {
+      store.close();
       rmSync(dir, { recursive: true, force: true });
     }
   });

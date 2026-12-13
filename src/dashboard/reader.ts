@@ -533,7 +533,7 @@ function buildCalibrationBins(
   return out;
 }
 
-function parseL2AsksJson(raw: string | null): OrderLevel[] | null {
+export function parseL2AsksJson(raw: string | null): OrderLevel[] | null {
   if (!raw) return null;
   try {
     const parsed = JSON.parse(raw) as unknown;
@@ -543,7 +543,7 @@ function parseL2AsksJson(raw: string | null): OrderLevel[] | null {
       if (Array.isArray(item) && item.length >= 2) {
         const p = Number(item[0]);
         const q = Number(item[1]);
-        if (Number.isFinite(p) && Number.isFinite(q) && p > 0 && q > 0) {
+        if (Number.isFinite(p) && Number.isFinite(q) && p > 0 && p < 1 && q > 0) {
           levels.push([p, q]);
         }
       }

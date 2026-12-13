@@ -6,7 +6,6 @@ import {
   type RoundOutcome,
   type Side,
 } from '../math/orderbook.ts';
-import { mean } from '../math/stats.ts';
 import type { SignalTrack } from '../storage/store.ts';
 
 export type SlippageGroupId =
@@ -70,10 +69,16 @@ export interface SlippageIncrementalSummary {
   evPerTrigger: number | null;
   /** Average incremental PnL per settled incremental order (extra insight). */
   evPerOrder: number | null;
-  /** Mean (markout_5s_mid - shadow_cost_fill) over incremental orders with 5s midpoint. */
+  /**
+   * Incremental-share-weighted mean of `(markout_5s_mid - marginalCost)`,
+   * where `marginalCost = (shadowTotalCost - baselineTotalCost) / extraShares`.
+   */
   markout5s: number | null;
   markout5sCount: number;
-  /** Mean (markout_15s_mid - shadow_cost_fill) over incremental orders with 15s midpoint. */
+  /**
+   * Incremental-share-weighted mean of `(markout_15s_mid - marginalCost)`,
+   * where `marginalCost = (shadowTotalCost - baselineTotalCost) / extraShares`.
+   */
   markout15s: number | null;
   markout15sCount: number;
 }
@@ -285,8 +290,12 @@ export function evaluateSlippageShadow(
     incResolvedOrderCount: number;
     incExtraShares: number;
     incSettledPnlSum: number;
-    incM5: number[];
-    incM15: number[];
+    incM5WeightedSum: number;
+    incM5WeightShares: number;
+    incM5Count: number;
+    incM15WeightedSum: number;
+    incM15WeightShares: number;
+    incM15Count: number;
   }
 
   const accByGroup = new Map<SlippageGroupId, Accumulator>();
@@ -302,8 +311,12 @@ export function evaluateSlippageShadow(
       incResolvedOrderCount: 0,
       incExtraShares: 0,
       incSettledPnlSum: 0,
-      incM5: [],
-      incM15: [],
+      incM5WeightedSum: 0,
+      incM5WeightShares: 0,
+      incM5Count: 0,
+      incM15WeightedSum: 0,
+      incM15WeightShares: 0,
+      incM15Count: 0,
     });
   }
 
@@ -319,6 +332,10 @@ export function evaluateSlippageShadow(
       : null;
 
     const replayA = replaySlippageIocQ1(sig.asksAtFill, limits.A_BASELINE, sig.feeRate);
+    const totalCostA =
+      replayA.filledShares > 1e-12 && replayA.costFill !== null
+        ? replayA.filledShares * replayA.costFill
+        : 0;
     const pnlA =
       payoutY !== null
         ? replayA.fillFraction > 0 && replayA.costFill !== null
@@ -364,11 +381,17 @@ export function evaluateSlippageShadow(
           acc.incSettledPnlSum += pnl - pnlA;
         }
         if (replay.costFill !== null) {
+          const totalCostX = replay.filledShares * replay.costFill;
+          const marginalCost = (totalCostX - totalCostA) / extraShares;
           if (sig.markout5sMid !== null) {
-            acc.incM5.push(sig.markout5sMid - replay.costFill);
+            acc.incM5WeightedSum += extraShares * (sig.markout5sMid - marginalCost);
+            acc.incM5WeightShares += extraShares;
+            acc.incM5Count++;
           }
           if (sig.markout15sMid !== null) {
-            acc.incM15.push(sig.markout15sMid - replay.costFill);
+            acc.incM15WeightedSum += extraShares * (sig.markout15sMid - marginalCost);
+            acc.incM15WeightShares += extraShares;
+            acc.incM15Count++;
           }
         }
       }
@@ -418,10 +441,12 @@ export function evaluateSlippageShadow(
         totalPnl: incTotalPnl,
         evPerTrigger: incEvPerTrigger,
         evPerOrder: incEvPerOrder,
-        markout5s: acc.incM5.length > 0 ? mean(acc.incM5) : null,
-        markout5sCount: acc.incM5.length,
-        markout15s: acc.incM15.length > 0 ? mean(acc.incM15) : null,
-        markout15sCount: acc.incM15.length,
+        markout5s:
+          acc.incM5WeightShares > 1e-12 ? acc.incM5WeightedSum / acc.incM5WeightShares : null,
+        markout5sCount: acc.incM5Count,
+        markout15s:
+          acc.incM15WeightShares > 1e-12 ? acc.incM15WeightedSum / acc.incM15WeightShares : null,
+        markout15sCount: acc.incM15Count,
       },
     };
   });

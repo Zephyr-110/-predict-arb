@@ -2,17 +2,14 @@ import { runDailyWalkForwardFreeze } from '../analytics/walkForward.ts';
 import { loadDotEnv } from '../config/envLoader.ts';
 import { computeSpecHash, loadRuntimeConfig, STRATEGY_SPEC_V2_1 } from '../config/specV21.ts';
 import { PaperTradingEngine, type ActiveRoundContext } from '../engine/paperRunner.ts';
+import { pollUnsettledRounds, recoverUnsettledRounds } from '../engine/settlementRecovery.ts';
 import { BinanceDualFeed, calibrateBinanceClock } from '../feeds/binanceWs.ts';
 import {
   PredictRoundBoundaryOracleFeed,
   PythHermesOracleFeed,
   type OracleFeedAdapter,
 } from '../feeds/oracleFeed.ts';
-import {
-  inferOutcomeFromPrices,
-  PredictRestClient,
-  type PredictMarketInfo,
-} from '../feeds/predictRest.ts';
+import { PredictRestClient, type PredictMarketInfo } from '../feeds/predictRest.ts';
 import { PredictWsClient } from '../feeds/predictWs.ts';
 import { normalizeYesOrderbook } from '../math/orderbook.ts';
 import { StrategyStore, toUtcDay } from '../storage/store.ts';
@@ -89,6 +86,14 @@ async function main(): Promise<void> {
 
   let currentRound: ActiveRoundContext | null = null;
   const unresolvedRounds = new Map<string, ActiveRoundContext>();
+
+  // Recover unsettled rounds (outcome IS NULL within 24h) from SQLite after restart
+  recoverUnsettledRounds({
+    store,
+    targetSymbol: cfg.targetSymbol,
+    nowMs: Date.now(),
+    unresolvedRounds,
+  });
 
   const attachOracle = (adapter: OracleFeedAdapter): void => {
     adapter.on('print', (p) => {
@@ -231,6 +236,7 @@ async function main(): Promise<void> {
     }
 
     const roundId = `${m.id}_${startsAtMs}`;
+    unresolvedRounds.delete(roundId);
     const feeRateBps = m.feeRateBps ?? STRATEGY_SPEC_V2_1.trigger.defaultFeeRate * 10000;
     if (feeRateBps !== 200) {
       console.warn(`[WARN] Market ${m.id} feeRateBps=${feeRateBps} differs from default 200!`);
@@ -291,24 +297,16 @@ async function main(): Promise<void> {
     }
 
     const now = Date.now();
-    for (const [roundId, r] of unresolvedRounds.entries()) {
-      if (now < r.endsAtMs + 2000) continue;
-      try {
-        const updated = await rest.getMarket(r.marketId);
-        const endPrice = updated.variantData?.endPrice;
-        const outcome = inferOutcomeFromPrices(r.s0, endPrice);
-        if (outcome !== null && endPrice !== null && endPrice !== undefined) {
-          engine.resolveRound(roundId, endPrice, r.s0, now, r.endsAtMs);
-          boundaryOracle.pushRoundBoundaryPrice(r.marketId, endPrice, r.endsAtMs);
-          unresolvedRounds.delete(roundId);
-          console.log(`[SETTLED] round=${roundId} S0=${r.s0} end=${endPrice} outcome=${outcome}`);
-        }
-      } catch (err) {
-        console.error(
-          `[SETTLE-POLL] ${roundId}: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
-    }
+    await pollUnsettledRounds({
+      store,
+      unresolvedRounds,
+      nowMs: now,
+      fetchMarket: (marketId) => rest.getMarket(marketId),
+      onResolved: (roundId, r, endPrice, _outcome, resolvedAtMs) => {
+        engine.resolveRound(roundId, endPrice, r.s0, resolvedAtMs, r.endsAtMs);
+        boundaryOracle.pushRoundBoundaryPrice(r.marketId, endPrice, r.endsAtMs);
+      },
+    });
   };
 
   binance.connect();
