@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 import { evaluateClusteredCalibration } from '../src/analytics/calibration.ts';
 import { evaluateDecisionGates } from '../src/analytics/decisionGates.ts';
 import { fitBayesianMarketFusion } from '../src/analytics/walkForward.ts';
+import { MIN_ROUNDS_PER_VALID_DAY, MS_PER_DAY } from '../src/config/epoch.ts';
 import { runSyntheticSimulation } from '../src/engine/syntheticSim.ts';
 import { createRng, logistic, logit } from '../src/math/stats.ts';
 import { StrategyStore, type ResolvedCalibrationRow } from '../src/storage/store.ts';
@@ -112,15 +113,22 @@ describe('Walk-Forward Calibration, Cluster Bootstrap & Decision Gates', () => {
   it('End-to-end 22-day synthetic simulation populates SQLite, runs walk-forward, and evaluates all gates', () => {
     const store = new StrategyStore(':memory:');
     try {
+      const simStartMs = Date.UTC(2026, 11, 15, 0, 0, 0);
       const sim = runSyntheticSimulation(store, {
         days: 22,
         roundsPerDay: 20,
         seed: 20261213,
+        startEpochMs: simStartMs,
       });
       assert.equal(sim.daysSimulated, 22);
       assert.equal(sim.totalRounds, 440);
 
-      const report = evaluateDecisionGates(store, { bootstrapReplicates: 400, bootstrapSeed: 123 });
+      const report = evaluateDecisionGates(store, {
+        bootstrapReplicates: 400,
+        bootstrapSeed: 123,
+        nowMs: simStartMs + 22 * MS_PER_DAY,
+        minRoundsPerValidDay: 20,
+      });
       assert.equal(report.elapsedDays, 22);
       assert.equal(report.calibration.roundCount, 440);
       assert.equal(report.calibration.snapshotCount, 440 * 5);
@@ -139,27 +147,31 @@ describe('Walk-Forward Calibration, Cluster Bootstrap & Decision Gates', () => {
   it('Kill switches trigger KILL on high sync P95 (>2s) and on 14-day low triggers (<30)', () => {
     const store = new StrategyStore(':memory:');
     try {
-      // Seed 15 days with 1 round/day and syncLag = 2500ms, zero trades
+      // Seed 15 full valid days (>= MIN_ROUNDS_PER_VALID_DAY rounds/day) and syncLag = 2500ms, zero trades
+      const baseStartMs = Date.UTC(2026, 11, 15, 0, 0, 0);
       for (let d = 0; d < 15; d++) {
-        const startsAtMs = Date.UTC(2026, 11, 15 + d, 0, 0, 0);
-        const utcDay = new Date(startsAtMs).toISOString().slice(0, 10);
-        store.upsertRound({
-          roundId: `r_${d}`,
-          marketId: `m_${d}`,
-          symbol: 'BTCUSDT',
-          startsAtMs,
-          endsAtMs: startsAtMs + 300_000,
-          s0: 100_000,
-          feeRateBps: 200,
-          delayMs: 0,
-          priceFeedProvider: 'CHAINLINK',
-          utcDay,
-        });
+        const dayStartMs = baseStartMs + d * MS_PER_DAY;
+        const utcDay = new Date(dayStartMs).toISOString().slice(0, 10);
+        for (let r = 0; r < MIN_ROUNDS_PER_VALID_DAY; r++) {
+          const startsAtMs = dayStartMs + r * 300_000;
+          store.upsertRound({
+            roundId: `r_${d}_${r}`,
+            marketId: `m_${d}_${r}`,
+            symbol: 'BTCUSDT',
+            startsAtMs,
+            endsAtMs: startsAtMs + 300_000,
+            s0: 100_000,
+            feeRateBps: 200,
+            delayMs: 0,
+            priceFeedProvider: 'CHAINLINK',
+            utcDay,
+          });
+        }
         for (let k = 0; k < 10; k++) {
           store.recordSyncTelemetry({
-            tsMs: startsAtMs + k * 1000,
+            tsMs: dayStartMs + k * 1000,
             utcDay,
-            roundId: `r_${d}`,
+            roundId: `r_${d}_0`,
             binanceTickAgeMs: 100,
             predictBookAgeMs: 2500,
             crossFeedSkewMs: 2500,
@@ -168,7 +180,10 @@ describe('Walk-Forward Calibration, Cluster Bootstrap & Decision Gates', () => {
         }
       }
 
-      const report = evaluateDecisionGates(store, { bootstrapReplicates: 200 });
+      const report = evaluateDecisionGates(store, {
+        bootstrapReplicates: 200,
+        nowMs: baseStartMs + 15 * MS_PER_DAY,
+      });
       assert.equal(report.verdict, 'KILL');
       const k5 = report.killSwitches.find((k) => k.id === 'K5_LOW_TRIGGERS');
       const k6 = report.killSwitches.find((k) => k.id === 'K6_SYNC_P95');

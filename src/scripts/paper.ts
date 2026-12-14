@@ -1,4 +1,5 @@
 import { runDailyWalkForwardFreeze } from '../analytics/walkForward.ts';
+import { EPOCH_START_MS } from '../config/epoch.ts';
 import { loadDotEnv } from '../config/envLoader.ts';
 import { computeSpecHash, loadRuntimeConfig, STRATEGY_SPEC_V2_1 } from '../config/specV21.ts';
 import { createNonReentrantRunner, RateLimitedLogger } from '../engine/paperGuards.ts';
@@ -40,10 +41,19 @@ async function main(): Promise<void> {
     `[PAPER] Network=${cfg.predictNetwork} Symbol=${cfg.targetSymbol} FlatPrimary=${cfg.flatPayoutPrimary} DeductPending=${cfg.deductPendingSettlements} DB=${cfg.dbPath}`,
   );
 
+  // P0: Invalidate any stale/untagged daily_params rows on/after epoch UTC day (e.g. 2026-12-14 fitted pre-patch)
+  // before recomputing clean-epoch frozen params for today.
+  const invalidatedDailyParams = store.invalidateStaleDailyParams(EPOCH_START_MS);
+  if (invalidatedDailyParams > 0) {
+    console.log(
+      `[WALK-FORWARD] Invalidated ${invalidatedDailyParams} stale/untagged daily_params row(s) before clean-epoch freeze`,
+    );
+  }
+
   const today = toUtcDay(startedAtMs);
   const initFrozen = runDailyWalkForwardFreeze(store, today, startedAtMs);
   console.log(
-    `[PAPER] Frozen daily params (${today}): alpha=${initFrozen.fusion.alpha.toFixed(4)}, gamma=${initFrozen.fusion.gamma.toFixed(4)}, syncGate=${initFrozen.record.syncGateMs}ms, momFirewall=${initFrozen.record.momentumFirewallEnabled}`,
+    `[PAPER] Frozen daily params (${today}, epoch=${EPOCH_START_MS}): alpha=${initFrozen.fusion.alpha.toFixed(4)}, gamma=${initFrozen.fusion.gamma.toFixed(4)}, syncGate=${initFrozen.record.syncGateMs}ms, momFirewall=${initFrozen.record.momentumFirewallEnabled}, trainRounds=${initFrozen.record.trainRounds}`,
   );
 
   const engine = new PaperTradingEngine(store, {

@@ -2,7 +2,7 @@ import { mkdirSync, statSync } from 'node:fs';
 import { appendFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
-import type { TimestampRangeFilter } from '../config/epoch.ts';
+import { EPOCH_START_MS, type TimestampRangeFilter } from '../config/epoch.ts';
 import { computeSpecHash, STRATEGY_SPEC_V2_1 } from '../config/specV21.ts';
 import { RateLimitedLogger, type LogSink } from '../engine/paperGuards.ts';
 import {
@@ -188,6 +188,8 @@ export interface DailyParamsRecord {
   momentumTaggedN: number;
   momentumDiffUsd: number | null;
   trainRounds: number;
+  /** Clean epoch boundary (ms) used when fitting this row (`null`/undefined for legacy pre-patch rows). */
+  epochStartMs?: number | null;
 }
 
 export interface ResolvedCalibrationRow {
@@ -652,7 +654,8 @@ export class StrategyStore {
         momentum_firewall_enabled INTEGER NOT NULL,
         momentum_tagged_n INTEGER NOT NULL,
         momentum_diff_usd REAL,
-        train_rounds INTEGER NOT NULL
+        train_rounds INTEGER NOT NULL,
+        epoch_start_ms INTEGER
       );
 
       CREATE INDEX IF NOT EXISTS idx_cal_day ON calibration_snapshots(utc_day);
@@ -720,6 +723,7 @@ export class StrategyStore {
       ['predict_transit_lag_ms', 'REAL'],
       ['predict_clock_calibrated', 'INTEGER'],
     ]);
+    ensureColumns('daily_params', [['epoch_start_ms', 'INTEGER']]);
   }
 
   private prepareStatements(): void {
@@ -849,8 +853,8 @@ export class StrategyStore {
         utc_day, frozen_at_ms, alpha, gamma, gamma_se, gamma_prob_gt_010,
         flat_near_alpha, flat_near_beta, flat_far_alpha, flat_far_beta,
         sync_gate_ms, sync_gate_frozen, momentum_firewall_enabled,
-        momentum_tagged_n, momentum_diff_usd, train_rounds
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        momentum_tagged_n, momentum_diff_usd, train_rounds, epoch_start_ms
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
     this.stmtUpsertCheckpoint = this.db.prepare(`
@@ -1457,22 +1461,60 @@ export class StrategyStore {
       rec.momentumTaggedN,
       rec.momentumDiffUsd,
       rec.trainRounds,
+      rec.epochStartMs ?? null,
     );
   }
 
   /**
+   * Invalidate any `daily_params` rows on or after the epoch UTC day that were fitted
+   * without clean epoch attribution (`epoch_start_ms IS NULL`), under an older epoch,
+   * or prior to `epochStartMs` (e.g. a 2026-12-14 row fitted from pre-epoch data before patch).
+   * Returns the number of deleted rows.
+   */
+  public invalidateStaleDailyParams(epochStartMs: number = EPOCH_START_MS): number {
+    const epochUtcDay = toUtcDay(epochStartMs);
+    const res = this.db
+      .prepare(
+        `DELETE FROM daily_params
+         WHERE utc_day >= ?
+           AND (epoch_start_ms IS NULL OR epoch_start_ms < ? OR frozen_at_ms < ?)`,
+      )
+      .run(epochUtcDay, epochStartMs, epochStartMs);
+    return Number(res.changes ?? 0);
+  }
+
+  /**
    * Retrieve latest frozen daily params strictly prior to `beforeUtcDay` when supplied (P2-2).
+   * When `filter.minTsMs` is supplied, ONLY returns rows explicitly fitted under a clean epoch
+   * (`epoch_start_ms >= minTsMs` AND `frozen_at_ms >= minTsMs`) so legacy pre-patch / pre-epoch
+   * rows can NEVER leak into the live engine or walk-forward rollover.
    */
   public getLatestDailyParams(
     beforeUtcDay?: string,
+    filter?: TimestampRangeFilter,
   ): (DailyParamsRecord & { fusion: FusionParams }) | null {
-    const row = (beforeUtcDay
-      ? this.db
-          .prepare(`SELECT * FROM daily_params WHERE utc_day < ? ORDER BY utc_day DESC LIMIT 1`)
-          .get(beforeUtcDay)
-      : this.db.prepare(`SELECT * FROM daily_params ORDER BY utc_day DESC LIMIT 1`).get()) as
-      | Record<string, unknown>
-      | undefined;
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+    if (beforeUtcDay) {
+      clauses.push('utc_day < ?');
+      params.push(beforeUtcDay);
+    }
+    if (filter?.minTsMs !== undefined) {
+      clauses.push('frozen_at_ms >= ?');
+      params.push(filter.minTsMs);
+      clauses.push('epoch_start_ms IS NOT NULL');
+      clauses.push('epoch_start_ms >= ?');
+      params.push(filter.minTsMs);
+    }
+    if (filter?.maxTsMsExclusive !== undefined) {
+      clauses.push('frozen_at_ms < ?');
+      params.push(filter.maxTsMsExclusive);
+    }
+    const sql =
+      clauses.length > 0
+        ? `SELECT * FROM daily_params WHERE ${clauses.join(' AND ')} ORDER BY utc_day DESC LIMIT 1`
+        : `SELECT * FROM daily_params ORDER BY utc_day DESC LIMIT 1`;
+    const row = this.db.prepare(sql).get(...params) as Record<string, unknown> | undefined;
 
     if (!row) return null;
     const rec: DailyParamsRecord = {
@@ -1492,6 +1534,10 @@ export class StrategyStore {
       momentumTaggedN: Number(row.momentum_tagged_n),
       momentumDiffUsd: row.momentum_diff_usd === null ? null : Number(row.momentum_diff_usd),
       trainRounds: Number(row.train_rounds),
+      epochStartMs:
+        row.epoch_start_ms === null || row.epoch_start_ms === undefined
+          ? null
+          : Number(row.epoch_start_ms),
     };
     return {
       ...rec,
@@ -1510,24 +1556,26 @@ export class StrategyStore {
     beforeUtcDay?: string,
     filter?: TimestampRangeFilter,
   ): ResolvedCalibrationRow[] {
-    const clauses = ['outcome IS NOT NULL', 'cold_start = 0'];
+    const clauses = ['c.outcome IS NOT NULL', 'c.cold_start = 0'];
     const params: Array<string | number> = [];
     if (beforeUtcDay) {
-      clauses.push('utc_day < ?');
+      clauses.push('COALESCE(r.utc_day, c.utc_day) < ?');
       params.push(beforeUtcDay);
     }
     if (filter?.minTsMs !== undefined) {
-      clauses.push('captured_at_ms >= ?');
+      // P1a: Whole-round segment attribution via parent round's starts_at_ms
+      clauses.push('COALESCE(r.starts_at_ms, c.captured_at_ms) >= ?');
       params.push(filter.minTsMs);
     }
     if (filter?.maxTsMsExclusive !== undefined) {
-      clauses.push('captured_at_ms < ?');
+      clauses.push('COALESCE(r.starts_at_ms, c.captured_at_ms) < ?');
       params.push(filter.maxTsMsExclusive);
     }
-    const sql = `SELECT round_id, utc_day, target_tau_sec, flat_tier, p_cont_up, m_u_star, q_up, p_final_up, p_flat_hat, outcome, y_up, y_up_flat05
-         FROM calibration_snapshots
+    const sql = `SELECT c.round_id, c.utc_day, c.target_tau_sec, c.flat_tier, c.p_cont_up, c.m_u_star, c.q_up, c.p_final_up, c.p_flat_hat, c.outcome, c.y_up, c.y_up_flat05
+         FROM calibration_snapshots c
+         LEFT JOIN rounds r ON c.round_id = r.round_id
          WHERE ${clauses.join(' AND ')}
-         ORDER BY captured_at_ms ASC`;
+         ORDER BY c.captured_at_ms ASC`;
 
     const rows = this.db.prepare(sql).all(...params) as Array<Record<string, unknown>>;
 
@@ -1552,34 +1600,36 @@ export class StrategyStore {
     beforeUtcDay?: string,
     filter?: TimestampRangeFilter,
   ): ResolvedTradeRow[] {
-    const clauses = ['resolved = 1'];
+    const clauses = ['t.resolved = 1'];
     const params: Array<string | number> = [];
     if (track) {
-      clauses.push('track = ?');
+      clauses.push('t.track = ?');
       params.push(track);
     }
     if (beforeUtcDay) {
-      clauses.push('utc_day < ?');
+      clauses.push('COALESCE(r.utc_day, t.utc_day) < ?');
       params.push(beforeUtcDay);
     }
     if (filter?.minTsMs !== undefined) {
-      clauses.push('t0_ms >= ?');
+      // P1a: Whole-round segment attribution via parent round's starts_at_ms
+      clauses.push('COALESCE(r.starts_at_ms, t.t0_ms) >= ?');
       params.push(filter.minTsMs);
     }
     if (filter?.maxTsMsExclusive !== undefined) {
-      clauses.push('t0_ms < ?');
+      clauses.push('COALESCE(r.starts_at_ms, t.t0_ms) < ?');
       params.push(filter.maxTsMsExclusive);
     }
     const sql = `
-      SELECT signal_id, round_id, utc_day, track, is_primary, excluded, exclusion_reasons_json,
-             boundary_basis_warn, momentum_tagged, momentum_blocked, side, latency_ms, bump_delay_ms, t0_ms,
-             fill_fraction, fill_skip_reason, cost_fill,
-             bump_mid, bump_ask, markout_bump,
-             markout_5s_gross, markout_5s_net, markout_15s_gross, markout_15s_net,
-             outcome, pnl_flat0, pnl_flat05, pnl_primary
-      FROM trade_signals
+      SELECT t.signal_id, t.round_id, t.utc_day, t.track, t.is_primary, t.excluded, t.exclusion_reasons_json,
+             t.boundary_basis_warn, t.momentum_tagged, t.momentum_blocked, t.side, t.latency_ms, t.bump_delay_ms, t.t0_ms,
+             t.fill_fraction, t.fill_skip_reason, t.cost_fill,
+             t.bump_mid, t.bump_ask, t.markout_bump,
+             t.markout_5s_gross, t.markout_5s_net, t.markout_15s_gross, t.markout_15s_net,
+             t.outcome, t.pnl_flat0, t.pnl_flat05, t.pnl_primary
+      FROM trade_signals t
+      LEFT JOIN rounds r ON t.round_id = r.round_id
       WHERE ${clauses.join(' AND ')}
-      ORDER BY t0_ms ASC
+      ORDER BY t.t0_ms ASC
     `;
     const rows = this.db.prepare(sql).all(...params) as Array<Record<string, unknown>>;
     return rows.map((r) => ({
@@ -1693,6 +1743,29 @@ export class StrategyStore {
       .prepare(`SELECT DISTINCT utc_day FROM rounds WHERE ${clauses.join(' AND ')} ORDER BY utc_day ASC`)
       .all(...params) as Array<{ utc_day: string }>;
     return rows.map((r) => String(r.utc_day));
+  }
+
+  /**
+   * Return sorted `starts_at_ms` timestamps for all rounds matching an optional epoch filter.
+   * Used by `computeCleanElapsedDays` so `decisionGates` and `reader` compute identical `elapsedDays`.
+   */
+  public getRoundStartsAtMs(filter?: TimestampRangeFilter): number[] {
+    const clauses: string[] = [];
+    const params: number[] = [];
+    if (filter?.minTsMs !== undefined) {
+      clauses.push('starts_at_ms >= ?');
+      params.push(filter.minTsMs);
+    }
+    if (filter?.maxTsMsExclusive !== undefined) {
+      clauses.push('starts_at_ms < ?');
+      params.push(filter.maxTsMsExclusive);
+    }
+    const sql =
+      clauses.length > 0
+        ? `SELECT starts_at_ms FROM rounds WHERE ${clauses.join(' AND ')} ORDER BY starts_at_ms ASC`
+        : `SELECT starts_at_ms FROM rounds ORDER BY starts_at_ms ASC`;
+    const rows = this.db.prepare(sql).all(...params) as Array<{ starts_at_ms: number }>;
+    return rows.map((r) => Number(r.starts_at_ms));
   }
 
   /**

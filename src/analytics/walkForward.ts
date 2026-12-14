@@ -1,3 +1,4 @@
+import { EPOCH_START_MS, type TimestampRangeFilter } from '../config/epoch.ts';
 import { STRATEGY_SPEC_V2_1 } from '../config/specV21.ts';
 import { evaluateMomentumFirewallActivation } from '../engine/trigger.ts';
 import {
@@ -236,18 +237,24 @@ export function fitBayesianMarketFusion(
 
 /**
  * Daily walk-forward parameter freeze for `targetUtcDay`.
- * Uses STRICTLY data and prior daily params with `utc_day < targetUtcDay` (zero lookahead).
+ * Uses STRICTLY clean post-epoch (`starts_at_ms >= epochStartMs`) data and prior clean daily params
+ * with `utc_day < targetUtcDay` (zero lookahead AND zero pre-epoch contamination).
+ * If clean samples are empty or insufficient, falls back cleanly to pre-registered prior defaults.
  */
 export function runDailyWalkForwardFreeze(
   store: StrategyStore,
   targetUtcDay: string,
   frozenAtMs: number,
+  options?: { epochStartMs?: number },
 ): {
   record: DailyParamsRecord;
   fusion: FusionParams;
   fit: GammaFitResult;
 } {
-  const priorCalRows = store.getResolvedCalibrationRows(targetUtcDay);
+  const epochStartMs = options?.epochStartMs ?? EPOCH_START_MS;
+  const cleanFilter: TimestampRangeFilter = { minTsMs: epochStartMs };
+
+  const priorCalRows = store.getResolvedCalibrationRows(targetUtcDay, cleanFilter);
   const fit = fitBayesianMarketFusion(priorCalRows);
 
   // Two-tier Beta(0.5, 99.5) empirical flat rate update with UNIFIED round snapshot weighting
@@ -269,9 +276,9 @@ export function runDailyWalkForwardFreeze(
   }
   const flatState = flatEst.cloneState();
 
-  // P2-2: Strictly query prior daily_params (`utc_day < targetUtcDay`)
-  const priorParams = store.getLatestDailyParams(targetUtcDay);
-  const observedDays = store.getObservedUtcDays().filter((d) => d < targetUtcDay);
+  // P2-2 + P0: Strictly query prior CLEAN-epoch daily_params (`utc_day < targetUtcDay` & `epoch_start_ms >= epochStartMs`)
+  const priorParams = store.getLatestDailyParams(targetUtcDay, cleanFilter);
+  const observedDays = store.getObservedUtcDays(cleanFilter).filter((d) => d < targetUtcDay);
   let syncGateMs: number = STRATEGY_SPEC_V2_1.trigger.syncGateHardCapMs;
   let syncGateFrozen = false;
 
@@ -279,7 +286,7 @@ export function runDailyWalkForwardFreeze(
     syncGateMs = priorParams.syncGateMs;
     syncGateFrozen = true;
   } else if (observedDays.length >= STRATEGY_SPEC_V2_1.trigger.syncGateMeasureDays) {
-    const lagSamples = store.getSyncLagSamples(targetUtcDay);
+    const lagSamples = store.getSyncLagSamples(targetUtcDay, cleanFilter);
     if (lagSamples.length >= 50) {
       const p95 = quantile(lagSamples, 0.95);
       syncGateMs = Math.min(
@@ -290,7 +297,7 @@ export function runDailyWalkForwardFreeze(
     }
   }
 
-  const priorPrimaryTrades = store.getResolvedTrades('PRIMARY_500MS', targetUtcDay);
+  const priorPrimaryTrades = store.getResolvedTrades('PRIMARY_500MS', targetUtcDay, cleanFilter);
   const momentumStats = evaluateMomentumFirewallActivation(priorPrimaryTrades);
   const momentumFirewallEnabled =
     Boolean(priorParams?.momentumFirewallEnabled) || momentumStats.shouldEnable;
@@ -318,6 +325,7 @@ export function runDailyWalkForwardFreeze(
     momentumTaggedN: momentumStats.taggedCount,
     momentumDiffUsd: momentumStats.diffUsd,
     trainRounds: fit.trainRounds,
+    epochStartMs,
   };
 
   store.saveDailyParams(record);

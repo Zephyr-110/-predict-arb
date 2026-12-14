@@ -44,8 +44,10 @@ export interface SlippageShadowInputSignal {
   t0Ask: number;
   pFinal: number;
   feeRate: number;
-  /** Optional trigger timestamp in ms (`t0_ms`), used when epoch segmentation filtering is requested. */
+  /** Optional trigger timestamp in ms (`t0_ms`), used as fallback when `roundStartsAtMs` is absent. */
   t0Ms?: number;
+  /** Optional parent round start timestamp in ms (`rounds.starts_at_ms`) for P1a whole-round epoch attribution. */
+  roundStartsAtMs?: number;
   /** Parsed top-N L2 ask book at t0 + 500ms. `null` => missing L2 (must be excluded!). */
   asksAtFill: readonly OrderLevel[] | null;
   markout5sMid: number | null;
@@ -278,7 +280,7 @@ export function evaluateSlippageShadow(
   filter?: TimestampRangeFilter,
 ): SlippageShadowReport {
   const primaryOnly = signals.filter(
-    (s) => s.track === 'PRIMARY_500MS' && matchesTimestampRange(s.t0Ms, filter),
+    (s) => s.track === 'PRIMARY_500MS' && matchesTimestampRange(s.roundStartsAtMs ?? s.t0Ms, filter),
   );
   let excludedNoL2 = 0;
   const eligible: Array<SlippageShadowInputSignal & { asksAtFill: readonly OrderLevel[] }> = [];

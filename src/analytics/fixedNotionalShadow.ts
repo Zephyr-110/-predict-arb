@@ -24,8 +24,10 @@ export interface FixedNotionalInputSignal {
   side: Side;
   t0Ask: number;
   feeRate: number;
-  /** Optional trigger timestamp in ms (`t0_ms`), used when epoch segmentation filtering is requested. */
+  /** Optional trigger timestamp in ms (`t0_ms`), used as fallback when `roundStartsAtMs` is absent. */
   t0Ms?: number;
+  /** Optional parent round start timestamp in ms (`rounds.starts_at_ms`) for P1a whole-round epoch attribution. */
+  roundStartsAtMs?: number;
   /** Parsed L2 asks at fill time (`null` => missing/invalid L2, excluded and counted in `excludedNoL2`). */
   asksAtFill: readonly OrderLevel[] | null;
   resolved: boolean;
@@ -254,7 +256,7 @@ export function evaluateFixedNotionalShadow(
       s.track === 'PRIMARY_500MS' &&
       s.resolved &&
       s.outcome !== null &&
-      matchesTimestampRange(s.t0Ms, options),
+      matchesTimestampRange(s.roundStartsAtMs ?? s.t0Ms, options),
   );
 
   let excludedNoL2 = 0;

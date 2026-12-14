@@ -1,3 +1,4 @@
+import { EPOCH_START_MS } from '../config/epoch.ts';
 import { STRATEGY_SPEC_V2_1 } from '../config/specV21.ts';
 import { BasisEstimator, type BasisCheckpointState } from '../math/basis.ts';
 import {
@@ -375,6 +376,8 @@ export class PaperTradingEngine {
       checkpointIntervalMs?: number;
       checkpointMaxGapSec?: number;
       perpStaleTimeoutMs?: number;
+      /** Clean epoch boundary in ms for loading frozen daily params (defaults to `EPOCH_START_MS`). */
+      epochStartMs?: number;
       logger?: LogSink;
       hooks?: PaperEngineHooks;
     },
@@ -393,7 +396,9 @@ export class PaperTradingEngine {
     this.rateLogger = new RateLimitedLogger({ intervalMs: 60_000, sink: options?.logger });
     this.hooks = options?.hooks ?? {};
 
-    const saved = this.store.getLatestDailyParams();
+    // P0: Clean-segment engine must ONLY eat clean-epoch-fitted daily params; otherwise fall back to prior defaults
+    const epochStartMs = options?.epochStartMs ?? EPOCH_START_MS;
+    const saved = this.store.getLatestDailyParams(undefined, { minTsMs: epochStartMs });
     if (saved) {
       this.fusionParams = saved.fusion;
       this.activeSyncGateMs = saved.syncGateMs;

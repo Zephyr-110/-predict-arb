@@ -27,6 +27,14 @@ export const EPOCH_REASON =
 export const REFERENCE_SEGMENT_LABEL =
   '历史参考段（分界前 ts < 2026-12-14 16:37 +08:00 · 不计入主口径与决策门）' as const;
 
+export const MS_PER_DAY = 86_400_000;
+export const FULL_DAY_ROUNDS_5M = 288; // 24h * 12 five-minute rounds/hour
+/**
+ * Minimum clean 5-minute rounds required within a completed 24h epoch-day bucket
+ * for that day to count as a valid operating day (50% uptime = 144 of 288 rounds/day).
+ */
+export const MIN_ROUNDS_PER_VALID_DAY = 144;
+
 export type SampleSegment = 'clean' | 'reference';
 
 export interface TimestampRangeFilter {
@@ -34,6 +42,73 @@ export interface TimestampRangeFilter {
   minTsMs?: number;
   /** Exclusive upper timestamp bound in epoch ms (`ts < maxTsMsExclusive`). */
   maxTsMsExclusive?: number;
+}
+
+export interface CleanElapsedDaysOptions {
+  /** Reference wall-clock timestamp in ms (e.g. `Date.now()`). */
+  nowMs: number;
+  /** Clean epoch boundary in ms (defaults to `EPOCH_START_MS`). */
+  epochStartMs?: number;
+  /** Minimum clean rounds required in a completed 24h bucket to count as a valid day (defaults to 144). */
+  minRoundsPerValidDay?: number;
+}
+
+export interface CleanElapsedDaysResult {
+  /** Valid completed operating days (`min(wallElapsedDays, validCompletedDayCount)`). */
+  elapsedDays: number;
+  /** Completed wall-clock 24h periods since epoch: `max(0, floor((nowMs - epochStartMs) / 86400000))`. */
+  wallElapsedDays: number;
+  /** Completed 24h epoch-day buckets (`0 <= k < wallElapsedDays`) with `>= minRoundsPerValidDay` clean rounds. */
+  validCompletedDayCount: number;
+}
+
+/**
+ * Compute clean elapsed operating days since `epochStartMs` without counting partial or down days:
+ * 1. `wallElapsedDays = max(0, floor((nowMs - epochStartMs) / 86400000))` ensures any in-progress
+ *    partial 24h period is NEVER counted as a full day.
+ * 2. Among completed 24h epoch-day buckets `k in [0, wallElapsedDays - 1]`, only buckets with
+ *    at least `minRoundsPerValidDay` clean rounds (`startsAtMs >= epochStartMs`) count as valid days,
+ *    preventing downtime / outage days from inflating `elapsedDays`.
+ */
+export function computeCleanElapsedDays(
+  roundStartsAtMs: readonly number[],
+  options: CleanElapsedDaysOptions,
+): CleanElapsedDaysResult {
+  const epochStartMs = options.epochStartMs ?? EPOCH_START_MS;
+  const minRoundsPerValidDay = Math.max(
+    1,
+    Math.floor(options.minRoundsPerValidDay ?? MIN_ROUNDS_PER_VALID_DAY),
+  );
+  const wallElapsedDays = Number.isFinite(options.nowMs)
+    ? Math.max(0, Math.floor((options.nowMs - epochStartMs) / MS_PER_DAY))
+    : 0;
+
+  if (wallElapsedDays === 0) {
+    return { elapsedDays: 0, wallElapsedDays: 0, validCompletedDayCount: 0 };
+  }
+
+  const countsByBucket = new Map<number, number>();
+  for (let i = 0; i < roundStartsAtMs.length; i++) {
+    const ts = roundStartsAtMs[i]!;
+    if (!Number.isFinite(ts) || ts < epochStartMs) continue;
+    const bucket = Math.floor((ts - epochStartMs) / MS_PER_DAY);
+    if (bucket >= 0 && bucket < wallElapsedDays) {
+      countsByBucket.set(bucket, (countsByBucket.get(bucket) ?? 0) + 1);
+    }
+  }
+
+  let validCompletedDayCount = 0;
+  for (const count of countsByBucket.values()) {
+    if (count >= minRoundsPerValidDay) {
+      validCompletedDayCount++;
+    }
+  }
+
+  return {
+    elapsedDays: Math.min(wallElapsedDays, validCompletedDayCount),
+    wallElapsedDays,
+    validCompletedDayCount,
+  };
 }
 
 /**

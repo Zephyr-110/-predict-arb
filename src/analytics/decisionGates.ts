@@ -1,4 +1,5 @@
 import {
+  computeCleanElapsedDays,
   EPOCH_DEPLOY_COMMIT,
   EPOCH_REASON,
   EPOCH_START_ISO,
@@ -131,29 +132,226 @@ function summarizeTrack(track: SignalTrack, rows: readonly ResolvedTradeRow[]): 
   };
 }
 
+export interface CoreDecisionGateInputs {
+  elapsedDays: number;
+  calibration: CalibrationReport;
+  gammaFit: GammaFitResult;
+  primaryResolvedTriggerCount: number;
+  primaryFilledCount: number;
+  primaryEvBootstrap: BootstrapInterval;
+  m5Count: number;
+  m15Count: number;
+  markout5sGrossBootstrap: BootstrapInterval;
+  markout15sGrossBootstrap: BootstrapInterval;
+  shadow800msEv: number | null;
+  syncSampleCount: number;
+  syncP95Ms: number | null;
+}
+
+export interface CoreDecisionGateResult {
+  killSwitches: GateCheckResult[];
+  canaryPromotionGates: GateCheckResult[];
+  anyKill: boolean;
+  allPromote: boolean;
+  verdict: 'KILL' | 'PROMOTE_CANARY' | 'CONTINUE_PAPER';
+}
+
+/**
+ * Pure, shared Kill-Switch (K1-K6) & Canary Promotion (P1-P6) gate evaluator.
+ * Reused by BOTH `evaluateDecisionGates` and `readDashboardSnapshot` so gate states
+ * and verdicts are guaranteed identical on the same DB without drift.
+ */
+export function evaluateCoreDecisionGates(inputs: CoreDecisionGateInputs): CoreDecisionGateResult {
+  const kCfg = STRATEGY_SPEC_V2_1.decisionGates.kill;
+  const pCfg = STRATEGY_SPEC_V2_1.decisionGates.canaryPromotion;
+  const {
+    elapsedDays,
+    calibration,
+    gammaFit,
+    primaryResolvedTriggerCount,
+    primaryFilledCount,
+    primaryEvBootstrap,
+    m5Count,
+    m15Count,
+    markout5sGrossBootstrap,
+    markout15sGrossBootstrap,
+    shadow800msEv,
+    syncSampleCount,
+    syncP95Ms,
+  } = inputs;
+
+  // --- 6 KILL SWITCHES (判死任一) ---
+  const k1Evaluated = elapsedDays >= kCfg.calibrationMinDays && calibration.roundCount > 0;
+  const k1Triggered = k1Evaluated && calibration.deltaLogLoss.ciLow > 0;
+
+  const k2Evaluated =
+    primaryFilledCount >= kCfg.markoutFastKillMinTrades &&
+    (m5Count >= kCfg.markoutFastKillMinTrades || m15Count >= kCfg.markoutFastKillMinTrades);
+  const k2Triggered =
+    k2Evaluated &&
+    ((Number.isFinite(markout15sGrossBootstrap.ciHigh) && markout15sGrossBootstrap.ciHigh < 0) ||
+      (Number.isFinite(markout5sGrossBootstrap.ciHigh) && markout5sGrossBootstrap.ciHigh < 0));
+
+  const k3Evaluated = elapsedDays >= kCfg.gammaMinDays && gammaFit.trainRounds > 0;
+  const k3Triggered = k3Evaluated && gammaFit.gammaProbGt010 < kCfg.gammaMinProb;
+
+  const k4Evaluated = primaryFilledCount >= kCfg.evMinTrades;
+  const k4Triggered = k4Evaluated && primaryEvBootstrap.probPositive < kCfg.evMinProb;
+
+  const k5Evaluated = elapsedDays >= kCfg.triggersMinDays;
+  const k5Triggered = k5Evaluated && primaryResolvedTriggerCount < kCfg.triggersMinCount;
+
+  const k6Evaluated = syncSampleCount >= 100 && syncP95Ms !== null;
+  const k6Triggered = k6Evaluated && syncP95Ms! > kCfg.syncP95MaxMs;
+
+  const killSwitches: GateCheckResult[] = [
+    {
+      id: 'K1_CALIBRATION_LL',
+      name: '5天后 ΔLL 95% CI 下界 > 0',
+      evaluated: k1Evaluated,
+      triggeredOrPassed: k1Triggered,
+      detail: `days=${elapsedDays}/${kCfg.calibrationMinDays}, ΔLL=${fmt(calibration.deltaLogLoss.estimate, 5)} [${fmt(calibration.deltaLogLoss.ciLow, 5)}, ${fmt(calibration.deltaLogLoss.ciHigh, 5)}]`,
+    },
+    {
+      id: 'K2_MARKOUT_FAST_KILL',
+      name: '80笔成交 markout 快杀',
+      evaluated: k2Evaluated,
+      triggeredOrPassed: k2Triggered,
+      detail: `filled=${primaryFilledCount}/${kCfg.markoutFastKillMinTrades}, m5=${fmt(markout5sGrossBootstrap.estimate, 5)} (CI_hi=${fmt(markout5sGrossBootstrap.ciHigh, 5)}), m15=${fmt(markout15sGrossBootstrap.estimate, 5)} (CI_hi=${fmt(markout15sGrossBootstrap.ciHigh, 5)})`,
+    },
+    {
+      id: 'K3_GAMMA_COLLAPSE',
+      name: '14天 γ 后验 P(γ>0.10) < 10%',
+      evaluated: k3Evaluated,
+      triggeredOrPassed: k3Triggered,
+      detail: `days=${elapsedDays}/${kCfg.gammaMinDays}, γ=${fmt(gammaFit.gammaHatUnconstrained, 4)} (SE=${fmt(gammaFit.gammaSe, 4)}), P(γ>0.10)=${fmtPct(gammaFit.gammaProbGt010)}`,
+    },
+    {
+      id: 'K4_EV_COLLAPSE',
+      name: '150笔 P(EV>0) < 10%',
+      evaluated: k4Evaluated,
+      triggeredOrPassed: k4Triggered,
+      detail: `filled=${primaryFilledCount}/${kCfg.evMinTrades}, EV=${fmt(primaryEvBootstrap.estimate, 5)}, P(EV>0)=${fmtPct(primaryEvBootstrap.probPositive)}`,
+    },
+    {
+      id: 'K5_LOW_TRIGGERS',
+      name: '14天触发 < 30',
+      evaluated: k5Evaluated,
+      triggeredOrPassed: k5Triggered,
+      detail: `days=${elapsedDays}/${kCfg.triggersMinDays}, triggers=${primaryResolvedTriggerCount}/${kCfg.triggersMinCount}`,
+    },
+    {
+      id: 'K6_SYNC_P95',
+      name: '同步 P95 > 2s',
+      evaluated: k6Evaluated,
+      triggeredOrPassed: k6Triggered,
+      detail: `samples=${syncSampleCount}, syncP95=${syncP95Ms !== null ? `${syncP95Ms.toFixed(1)}ms` : 'N/A'} (cap=${kCfg.syncP95MaxMs}ms)`,
+    },
+  ];
+
+  // --- 6 CANARY PROMOTION GATES (晋级金丝雀全满足) ---
+  const p1 = elapsedDays >= pCfg.minDays;
+  const p2 = primaryFilledCount >= pCfg.minFilledTrades;
+  const p3 =
+    primaryFilledCount > 0 && primaryEvBootstrap.probPositive >= pCfg.minEvPositiveProb;
+  const p4 =
+    Number.isFinite(markout5sGrossBootstrap.estimate) &&
+    Number.isFinite(markout15sGrossBootstrap.estimate) &&
+    markout5sGrossBootstrap.estimate > 0 &&
+    markout15sGrossBootstrap.estimate > 0;
+  const p5 = shadow800msEv !== null && shadow800msEv > pCfg.minShadow800msEv;
+  const p6 = gammaFit.gammaHatUnconstrained > pCfg.minGamma;
+
+  const canaryPromotionGates: GateCheckResult[] = [
+    {
+      id: 'P1_MIN_DAYS',
+      name: '运行天数 ≥ 21天',
+      evaluated: true,
+      triggeredOrPassed: p1,
+      detail: `${elapsedDays} / ${pCfg.minDays} days`,
+    },
+    {
+      id: 'P2_MIN_FILLS',
+      name: '主轨成交 ≥ 300笔',
+      evaluated: true,
+      triggeredOrPassed: p2,
+      detail: `${primaryFilledCount} / ${pCfg.minFilledTrades} fills`,
+    },
+    {
+      id: 'P3_PROB_EV_POS',
+      name: 'P(EV>0) ≥ 90%',
+      evaluated: primaryFilledCount > 0,
+      triggeredOrPassed: p3,
+      detail: `P(EV>0)=${fmtPct(primaryEvBootstrap.probPositive)}, EV=${fmt(primaryEvBootstrap.estimate, 5)}`,
+    },
+    {
+      id: 'P4_POSITIVE_MARKOUT',
+      name: '5s & 15s markout > 0',
+      evaluated: m5Count > 0 && m15Count > 0,
+      triggeredOrPassed: p4,
+      detail: `m5=${fmt(markout5sGrossBootstrap.estimate, 5)}, m15=${fmt(markout15sGrossBootstrap.estimate, 5)}`,
+    },
+    {
+      id: 'P5_SHADOW_800MS_EV',
+      name: '800ms 影子轨 EV > -0.005',
+      evaluated: shadow800msEv !== null,
+      triggeredOrPassed: p5,
+      detail: `EV_800ms=${shadow800msEv !== null ? fmt(shadow800msEv, 5) : 'N/A'} (min=${pCfg.minShadow800msEv})`,
+    },
+    {
+      id: 'P6_GAMMA_GT_015',
+      name: 'γ > 0.15',
+      evaluated: gammaFit.trainRounds > 0,
+      triggeredOrPassed: p6,
+      detail: `γ=${fmt(gammaFit.gammaHatUnconstrained, 4)} (frozen=${fmt(gammaFit.gammaFrozen, 4)}, min=${pCfg.minGamma})`,
+    },
+  ];
+
+  const anyKill = killSwitches.some((k) => k.triggeredOrPassed);
+  const allPromote = canaryPromotionGates.every((g) => g.triggeredOrPassed);
+  const verdict = anyKill ? 'KILL' : allPromote ? 'PROMOTE_CANARY' : 'CONTINUE_PAPER';
+
+  return {
+    killSwitches,
+    canaryPromotionGates,
+    anyKill,
+    allPromote,
+    verdict,
+  };
+}
+
 /**
  * Evaluate all Strategy v2.2-prelaunch Kill Switches (6 rules) & Canary Promotion Gates (6 rules).
  * P1-4: Automatically aligns calibration target with `store.flatPayoutPrimary === 0.5`.
- * Epoch segmentation: Strictly evaluates on clean post-epoch samples (`ts >= epochStartMs`,
- * default `EPOCH_START_MS`) and counts elapsed days from the epoch boundary only.
+ * Epoch segmentation: Strictly evaluates on clean post-epoch samples (`starts_at_ms >= epochStartMs`,
+ * default `EPOCH_START_MS`) and counts elapsed full valid operating days from the epoch boundary only.
  */
 export function evaluateDecisionGates(
   store: StrategyStore,
-  options?: { bootstrapReplicates?: number; bootstrapSeed?: number; epochStartMs?: number },
+  options?: {
+    bootstrapReplicates?: number;
+    bootstrapSeed?: number;
+    epochStartMs?: number;
+    nowMs?: number;
+    minRoundsPerValidDay?: number;
+  },
 ): DecisionReport {
-  const kCfg = STRATEGY_SPEC_V2_1.decisionGates.kill;
-  const pCfg = STRATEGY_SPEC_V2_1.decisionGates.canaryPromotion;
   const replicates =
     options?.bootstrapReplicates ?? STRATEGY_SPEC_V2_1.decisionGates.bootstrapReplicates;
   const seed = options?.bootstrapSeed ?? STRATEGY_SPEC_V2_1.decisionGates.bootstrapSeed;
   const epochStartMs = options?.epochStartMs ?? EPOCH_START_MS;
+  const nowMs = options?.nowMs ?? Date.now();
   const cleanFilter = { minTsMs: epochStartMs };
   const refFilter = { maxTsMsExclusive: epochStartMs };
   const useFlat05Target = store.flatPayoutPrimary === 0.5;
 
-  // Clean segment only: day count starts from epoch
-  const observedDays = store.getObservedUtcDays(cleanFilter);
-  const elapsedDays = observedDays.length;
+  // Clean segment only: completed 24h epoch-days with >= minRoundsPerValidDay clean rounds (P1c)
+  const cleanRoundStartsAtMs = store.getRoundStartsAtMs(cleanFilter);
+  const { elapsedDays } = computeCleanElapsedDays(cleanRoundStartsAtMs, {
+    nowMs,
+    epochStartMs,
+    minRoundsPerValidDay: options?.minRoundsPerValidDay,
+  });
 
   const calRows = store.getResolvedCalibrationRows(undefined, cleanFilter);
   const calibration = evaluateClusteredCalibration(calRows, {
@@ -256,140 +454,24 @@ export function evaluateDecisionGates(
     },
   );
 
-  // --- 6 KILL SWITCHES (判死任一) ---
-  const k1Evaluated = elapsedDays >= kCfg.calibrationMinDays && calibration.roundCount > 0;
-  const k1Triggered = k1Evaluated && calibration.deltaLogLoss.ciLow > 0;
-
-  const k2Evaluated =
-    primaryFilled.length >= kCfg.markoutFastKillMinTrades &&
-    (m5Values.length >= kCfg.markoutFastKillMinTrades ||
-      m15Values.length >= kCfg.markoutFastKillMinTrades);
-  const k2Triggered =
-    k2Evaluated &&
-    ((Number.isFinite(markout15sGrossBootstrap.ciHigh) && markout15sGrossBootstrap.ciHigh < 0) ||
-      (Number.isFinite(markout5sGrossBootstrap.ciHigh) && markout5sGrossBootstrap.ciHigh < 0));
-
-  const k3Evaluated = elapsedDays >= kCfg.gammaMinDays && gammaFit.trainRounds > 0;
-  const k3Triggered = k3Evaluated && gammaFit.gammaProbGt010 < kCfg.gammaMinProb;
-
-  const k4Evaluated = primaryFilled.length >= kCfg.evMinTrades;
-  const k4Triggered = k4Evaluated && primaryEvBootstrap.probPositive < kCfg.evMinProb;
-
-  const k5Evaluated = elapsedDays >= kCfg.triggersMinDays;
-  const k5Triggered = k5Evaluated && primaryRows.length < kCfg.triggersMinCount;
-
-  const k6Evaluated = syncSamples.length >= 100 && syncP95Ms !== null;
-  const k6Triggered = k6Evaluated && syncP95Ms! > kCfg.syncP95MaxMs;
-
-  const killSwitches: GateCheckResult[] = [
-    {
-      id: 'K1_CALIBRATION_LL',
-      name: '5天后 ΔLL 95% CI 下界 > 0',
-      evaluated: k1Evaluated,
-      triggeredOrPassed: k1Triggered,
-      detail: `days=${elapsedDays}/${kCfg.calibrationMinDays}, ΔLL=${fmt(calibration.deltaLogLoss.estimate, 5)} [${fmt(calibration.deltaLogLoss.ciLow, 5)}, ${fmt(calibration.deltaLogLoss.ciHigh, 5)}]`,
-    },
-    {
-      id: 'K2_MARKOUT_FAST_KILL',
-      name: '80笔成交 markout 快杀',
-      evaluated: k2Evaluated,
-      triggeredOrPassed: k2Triggered,
-      detail: `filled=${primaryFilled.length}/${kCfg.markoutFastKillMinTrades}, m5=${fmt(markout5sGrossBootstrap.estimate, 5)} (CI_hi=${fmt(markout5sGrossBootstrap.ciHigh, 5)}), m15=${fmt(markout15sGrossBootstrap.estimate, 5)} (CI_hi=${fmt(markout15sGrossBootstrap.ciHigh, 5)})`,
-    },
-    {
-      id: 'K3_GAMMA_COLLAPSE',
-      name: '14天 γ 后验 P(γ>0.10) < 10%',
-      evaluated: k3Evaluated,
-      triggeredOrPassed: k3Triggered,
-      detail: `days=${elapsedDays}/${kCfg.gammaMinDays}, γ=${fmt(gammaFit.gammaHatUnconstrained, 4)} (SE=${fmt(gammaFit.gammaSe, 4)}), P(γ>0.10)=${fmtPct(gammaFit.gammaProbGt010)}`,
-    },
-    {
-      id: 'K4_EV_COLLAPSE',
-      name: '150笔 P(EV>0) < 10%',
-      evaluated: k4Evaluated,
-      triggeredOrPassed: k4Triggered,
-      detail: `filled=${primaryFilled.length}/${kCfg.evMinTrades}, EV=${fmt(primaryEvBootstrap.estimate, 5)}, P(EV>0)=${fmtPct(primaryEvBootstrap.probPositive)}`,
-    },
-    {
-      id: 'K5_LOW_TRIGGERS',
-      name: '14天触发 < 30',
-      evaluated: k5Evaluated,
-      triggeredOrPassed: k5Triggered,
-      detail: `days=${elapsedDays}/${kCfg.triggersMinDays}, triggers=${primaryRows.length}/${kCfg.triggersMinCount}`,
-    },
-    {
-      id: 'K6_SYNC_P95',
-      name: '同步 P95 > 2s',
-      evaluated: k6Evaluated,
-      triggeredOrPassed: k6Triggered,
-      detail: `samples=${syncSamples.length}, syncP95=${syncP95Ms !== null ? `${syncP95Ms.toFixed(1)}ms` : 'N/A'} (cap=${kCfg.syncP95MaxMs}ms)`,
-    },
-  ];
-
-  // --- 6 CANARY PROMOTION GATES (晋级金丝雀全满足) ---
-  const p1 = elapsedDays >= pCfg.minDays;
-  const p2 = primaryFilled.length >= pCfg.minFilledTrades;
-  const p3 =
-    primaryFilled.length > 0 && primaryEvBootstrap.probPositive >= pCfg.minEvPositiveProb;
-  const p4 =
-    Number.isFinite(markout5sGrossBootstrap.estimate) &&
-    Number.isFinite(markout15sGrossBootstrap.estimate) &&
-    markout5sGrossBootstrap.estimate > 0 &&
-    markout15sGrossBootstrap.estimate > 0;
-  const p5 = shadow800msEv !== null && shadow800msEv > pCfg.minShadow800msEv;
-  const p6 = gammaFit.gammaHatUnconstrained > pCfg.minGamma;
-
-  const canaryPromotionGates: GateCheckResult[] = [
-    {
-      id: 'P1_MIN_DAYS',
-      name: '运行天数 ≥ 21天',
-      evaluated: true,
-      triggeredOrPassed: p1,
-      detail: `${elapsedDays} / ${pCfg.minDays} days`,
-    },
-    {
-      id: 'P2_MIN_FILLS',
-      name: '主轨成交 ≥ 300笔',
-      evaluated: true,
-      triggeredOrPassed: p2,
-      detail: `${primaryFilled.length} / ${pCfg.minFilledTrades} fills`,
-    },
-    {
-      id: 'P3_PROB_EV_POS',
-      name: 'P(EV>0) ≥ 90%',
-      evaluated: primaryFilled.length > 0,
-      triggeredOrPassed: p3,
-      detail: `P(EV>0)=${fmtPct(primaryEvBootstrap.probPositive)}, EV=${fmt(primaryEvBootstrap.estimate, 5)}`,
-    },
-    {
-      id: 'P4_POSITIVE_MARKOUT',
-      name: '5s & 15s markout > 0',
-      evaluated: m5Values.length > 0 && m15Values.length > 0,
-      triggeredOrPassed: p4,
-      detail: `m5=${fmt(markout5sGrossBootstrap.estimate, 5)}, m15=${fmt(markout15sGrossBootstrap.estimate, 5)}`,
-    },
-    {
-      id: 'P5_SHADOW_800MS_EV',
-      name: '800ms 影子轨 EV > -0.005',
-      evaluated: shadow800msEv !== null,
-      triggeredOrPassed: p5,
-      detail: `EV_800ms=${shadow800msEv !== null ? fmt(shadow800msEv, 5) : 'N/A'} (min=${pCfg.minShadow800msEv})`,
-    },
-    {
-      id: 'P6_GAMMA_GT_015',
-      name: 'γ > 0.15',
-      evaluated: gammaFit.trainRounds > 0,
-      triggeredOrPassed: p6,
-      detail: `γ=${fmt(gammaFit.gammaHatUnconstrained, 4)} (frozen=${fmt(gammaFit.gammaFrozen, 4)}, min=${pCfg.minGamma})`,
-    },
-  ];
-
-  const anyKill = killSwitches.some((k) => k.triggeredOrPassed);
-  const allPromote = canaryPromotionGates.every((g) => g.triggeredOrPassed);
-  const verdict = anyKill ? 'KILL' : allPromote ? 'PROMOTE_CANARY' : 'CONTINUE_PAPER';
+  const { killSwitches, canaryPromotionGates, verdict } = evaluateCoreDecisionGates({
+    elapsedDays,
+    calibration,
+    gammaFit,
+    primaryResolvedTriggerCount: primaryRows.length,
+    primaryFilledCount: primaryFilled.length,
+    primaryEvBootstrap,
+    m5Count: m5Values.length,
+    m15Count: m15Values.length,
+    markout5sGrossBootstrap,
+    markout15sGrossBootstrap,
+    shadow800msEv,
+    syncSampleCount: syncSamples.length,
+    syncP95Ms,
+  });
 
   return {
-    generatedAtIso: new Date().toISOString(),
+    generatedAtIso: new Date(nowMs).toISOString(),
     specVersion: STRATEGY_SPEC_V2_1.version,
     specHash: computeSpecHash(),
     epochStartMs,

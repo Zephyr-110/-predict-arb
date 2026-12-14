@@ -2,6 +2,7 @@ import { existsSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { bootstrapMean, evaluateClusteredCalibration } from '../analytics/calibration.ts';
+import { evaluateCoreDecisionGates } from '../analytics/decisionGates.ts';
 import {
   computeCapitalOccupancy,
   computeRollingDriftWindow,
@@ -29,6 +30,7 @@ import {
 } from '../analytics/slippageShadow.ts';
 import { fitBayesianMarketFusion } from '../analytics/walkForward.ts';
 import {
+  computeCleanElapsedDays,
   EPOCH_DEPLOY_COMMIT,
   EPOCH_REASON,
   EPOCH_START_ISO,
@@ -300,6 +302,8 @@ export interface DashboardReaderOptions {
   bootstrapReplicates?: number;
   /** Override clean sample epoch boundary in ms (defaults to shared EPOCH_START_MS). */
   epochStartMs?: number;
+  /** Override minimum clean rounds per 24h bucket for valid operating day count (defaults to MIN_ROUNDS_PER_VALID_DAY). */
+  minRoundsPerValidDay?: number;
 }
 
 function getFileSizeSafe(path: string): number {
@@ -755,9 +759,11 @@ function aggregateTrackSignals(params: {
   nowMs: number;
 }): {
   signalsByTrack: Record<string, DashboardTrackSignals>;
+  primaryResolvedTriggerCount: number;
   primaryFilledPnls: number[];
   primaryM5Gross: number[];
   primaryM15Gross: number[];
+  shadow800ResolvedFilledPnls: number[];
   primaryLockIntervals: CapitalLockInterval[];
   primarySlippageInputs: SlippageShadowInputSignal[];
   primaryFixed1uInputs: FixedNotionalInputSignal[];
@@ -773,9 +779,11 @@ function aggregateTrackSignals(params: {
     grouped.get(row.track)?.push(row);
   }
 
+  let primaryResolvedTriggerCount = 0;
   const primaryFilledPnls: number[] = [];
   const primaryM5Gross: number[] = [];
   const primaryM15Gross: number[] = [];
+  const shadow800ResolvedFilledPnls: number[] = [];
   const primaryLockIntervals: CapitalLockInterval[] = [];
   const primarySlippageInputs: SlippageShadowInputSignal[] = [];
   const primaryFixed1uInputs: FixedNotionalInputSignal[] = [];
@@ -825,6 +833,7 @@ function aggregateTrackSignals(params: {
 
       // Slippage & Fixed-1U shadow inputs (strictly PRIMARY_500MS only; missing L2 counted as excludedNoL2)
       if (track === 'PRIMARY_500MS') {
+        if (isResolved) primaryResolvedTriggerCount++;
         const rowFeeRate = rMeta?.feeRate ?? STRATEGY_SPEC_V2_1.trigger.defaultFeeRate;
         primarySlippageInputs.push({
           signalId: String(r.signal_id),
@@ -834,6 +843,7 @@ function aggregateTrackSignals(params: {
           pFinal: Number(r.p_final),
           feeRate: rowFeeRate,
           t0Ms: Number(r.t0_ms),
+          roundStartsAtMs: rMeta?.startsAtMs,
           asksAtFill: parsedL2Asks,
           markout5sMid: r.markout_5s_mid === null ? null : Number(r.markout_5s_mid),
           markout15sMid: r.markout_15s_mid === null ? null : Number(r.markout_15s_mid),
@@ -847,6 +857,7 @@ function aggregateTrackSignals(params: {
           t0Ask: Number(r.t0_ask),
           feeRate: rowFeeRate,
           t0Ms: Number(r.t0_ms),
+          roundStartsAtMs: rMeta?.startsAtMs,
           asksAtFill: parsedL2Asks,
           resolved: isResolved,
           outcome: r.outcome,
@@ -896,11 +907,14 @@ function aggregateTrackSignals(params: {
               isResolved && rMeta?.resolvedAtMs !== null && rMeta?.resolvedAtMs !== undefined,
           });
 
-          if (isResolved) {
-            if (pnl !== null) primaryFilledPnls.push(pnl);
+          if (isResolved && pnl !== null) {
+            primaryFilledPnls.push(pnl);
             if (r.markout_5s_gross !== null) primaryM5Gross.push(Number(r.markout_5s_gross));
             if (r.markout_15s_gross !== null) primaryM15Gross.push(Number(r.markout_15s_gross));
           }
+        } else if (track === 'SHADOW_LAT_800MS' && isResolved && pnl !== null) {
+          // P1b: Exclude unsettled SHADOW_LAT_800MS fills from P5 shadow800msEv numerator & denominator
+          shadow800ResolvedFilledPnls.push(pnl);
         }
 
         if (isResolved && pnl !== null && r.outcome !== null) {
@@ -1044,9 +1058,11 @@ function aggregateTrackSignals(params: {
 
   return {
     signalsByTrack,
+    primaryResolvedTriggerCount,
     primaryFilledPnls,
     primaryM5Gross,
     primaryM15Gross,
+    shadow800ResolvedFilledPnls,
     primaryLockIntervals,
     primarySlippageInputs,
     primaryFixed1uInputs,
@@ -1201,6 +1217,7 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
     const roundCols = getColumns('rounds');
     const roundMetaMap = new Map<string, RoundMeta>();
     const roundSettlementResiduals: number[] = [];
+    const cleanRoundStartsAtMs: number[] = [];
     const cleanObservedDaysSet = new Set<string>();
     const refObservedDaysSet = new Set<string>();
     let cleanRoundCount = 0;
@@ -1238,6 +1255,7 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
         });
         if (startsAtMs >= epochStartMs) {
           cleanRoundCount++;
+          cleanRoundStartsAtMs.push(startsAtMs);
           cleanObservedDaysSet.add(utcDay);
           if (r.settlement_basis_residual_bps !== null) {
             const v = Number(r.settlement_basis_residual_bps);
@@ -1251,7 +1269,12 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
       }
     }
     const observedDaysSorted = [...cleanObservedDaysSet].sort();
-    const elapsedDays = observedDaysSorted.length;
+    // P1c: Completed 24h epoch-days with >= minRoundsPerValidDay clean rounds (consistent with decisionGates)
+    const { elapsedDays } = computeCleanElapsedDays(cleanRoundStartsAtMs, {
+      nowMs,
+      epochStartMs,
+      minRoundsPerValidDay: options.minRoundsPerValidDay,
+    });
     const latestUtcDay =
       observedDaysSorted.length > 0 ? observedDaysSorted[observedDaysSorted.length - 1]! : null;
     const refObservedDaysCount = refObservedDaysSet.size;
@@ -1290,7 +1313,10 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
           yUp: Number(r.y_up),
           yUpFlat05: Number(r.y_up_flat05),
         };
-        if (capturedAtMs >= epochStartMs) {
+        // P1a: Unified whole-round segment attribution via parent round's startsAtMs
+        const roundMeta = roundMetaMap.get(rid);
+        const segmentTsMs = roundMeta ? roundMeta.startsAtMs : capturedAtMs;
+        if (segmentTsMs >= epochStartMs) {
           calRows.push(calItem);
           const sigEff = Number(r.sigma_eff);
           if (Number.isFinite(sigEff) && sigEff > 0) {
@@ -1465,7 +1491,10 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
 
       for (const row of allSigs) {
         const t0Ms = Number(row.t0_ms);
-        if (t0Ms >= epochStartMs) {
+        // P1a: Unified whole-round segment attribution via parent round's startsAtMs
+        const roundMeta = roundMetaMap.get(String(row.round_id));
+        const segmentTsMs = roundMeta ? roundMeta.startsAtMs : t0Ms;
+        if (segmentTsMs >= epochStartMs) {
           cleanTradeRows.push(row);
         } else {
           refTradeRows.push(row);
@@ -1607,9 +1636,10 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
     const syncP95Ms = computeWeightedQuantile(weightedPoints, totalSyncWeight, 0.95);
     const syncP99Ms = computeWeightedQuantile(weightedPoints, totalSyncWeight, 0.99);
 
-    // 6. Kill switches (6 rules)
+    // 6. Kill switches (K1-K6) & Canary promotion (P1-P6) — strictly reusing shared evaluateCoreDecisionGates (P1b)
     const kCfg = STRATEGY_SPEC_V2_1.decisionGates.kill;
     const primaryTrack = signalsByTrack.PRIMARY_500MS!;
+    const primaryResolvedTriggerCount = cleanAgg.primaryResolvedTriggerCount;
     const primaryEvBoot = bootstrapMean(
       primaryFilledPnls,
       replicates,
@@ -1625,68 +1655,105 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
       replicates,
       STRATEGY_SPEC_V2_1.decisionGates.bootstrapSeed + 104,
     );
+    const shadow800msEv =
+      cleanAgg.shadow800ResolvedFilledPnls.length > 0
+        ? mean(cleanAgg.shadow800ResolvedFilledPnls)
+        : null;
 
-    const k1Kill =
-      elapsedDays >= kCfg.calibrationMinDays &&
-      calEval.roundCount > 0 &&
-      calEval.deltaLogLoss.ciLow > 0;
+    const coreGates = evaluateCoreDecisionGates({
+      elapsedDays,
+      calibration: calEval,
+      gammaFit,
+      primaryResolvedTriggerCount,
+      primaryFilledCount: primaryFilledPnls.length,
+      primaryEvBootstrap: primaryEvBoot,
+      m5Count: primaryM5Gross.length,
+      m15Count: primaryM15Gross.length,
+      markout5sGrossBootstrap: m5Boot,
+      markout15sGrossBootstrap: m15Boot,
+      shadow800msEv,
+      syncSampleCount,
+      syncP95Ms,
+    });
+    const coreKillById = new Map(coreGates.killSwitches.map((k) => [k.id, k]));
+
+    const k1Kill = coreKillById.get('K1_CALIBRATION_LL')!.triggeredOrPassed;
     const k1Warn =
       !k1Kill &&
       calEval.roundCount > 0 &&
       (calEval.deltaLogLoss.estimate > 0 ||
         (elapsedDays >= 3 && calEval.deltaLogLoss.ciLow > -0.004));
-    const k1Status: SemanticStatus =
-      calEval.roundCount === 0 ? 'pending' : k1Kill ? 'kill' : k1Warn ? 'warn' : 'ok';
+    const k1Status: SemanticStatus = k1Kill
+      ? 'kill'
+      : calEval.roundCount === 0
+        ? 'pending'
+        : k1Warn
+          ? 'warn'
+          : 'ok';
 
-    const k2Kill =
-      primaryFilledPnls.length >= kCfg.markoutFastKillMinTrades &&
-      ((Number.isFinite(m15Boot.ciHigh) && m15Boot.ciHigh < 0) ||
-        (Number.isFinite(m5Boot.ciHigh) && m5Boot.ciHigh < 0));
+    const k2Kill = coreKillById.get('K2_MARKOUT_FAST_KILL')!.triggeredOrPassed;
     const k2Warn =
       !k2Kill &&
-      primaryM5Gross.length >= 15 &&
+      (primaryM5Gross.length >= 15 || primaryM15Gross.length >= 15) &&
       ((Number.isFinite(m5Boot.estimate) && m5Boot.estimate < 0) ||
         (Number.isFinite(m15Boot.estimate) && m15Boot.estimate < 0));
-    const k2Status: SemanticStatus =
-      primaryM5Gross.length === 0 ? 'pending' : k2Kill ? 'kill' : k2Warn ? 'warn' : 'ok';
+    const k2Status: SemanticStatus = k2Kill
+      ? 'kill'
+      : primaryM5Gross.length === 0 && primaryM15Gross.length === 0
+        ? 'pending'
+        : k2Warn
+          ? 'warn'
+          : 'ok';
 
-    const k3Kill =
-      elapsedDays >= kCfg.gammaMinDays &&
-      gammaFit.trainRounds > 0 &&
-      gammaFit.gammaProbGt010 < kCfg.gammaMinProb;
+    const k3Kill = coreKillById.get('K3_GAMMA_COLLAPSE')!.triggeredOrPassed;
     const k3Warn =
       !k3Kill &&
       gammaFit.trainRounds > 0 &&
       (gammaFit.gammaProbGt010 < 0.25 || gammaFit.gammaHatUnconstrained < 0.15);
-    const k3Status: SemanticStatus =
-      gammaFit.trainRounds === 0 ? 'pending' : k3Kill ? 'kill' : k3Warn ? 'warn' : 'ok';
+    const k3Status: SemanticStatus = k3Kill
+      ? 'kill'
+      : gammaFit.trainRounds === 0
+        ? 'pending'
+        : k3Warn
+          ? 'warn'
+          : 'ok';
 
-    const k4Kill =
-      primaryFilledPnls.length >= kCfg.evMinTrades &&
-      primaryEvBoot.probPositive < kCfg.evMinProb;
+    const k4Kill = coreKillById.get('K4_EV_COLLAPSE')!.triggeredOrPassed;
     const k4Warn =
       !k4Kill &&
       primaryFilledPnls.length >= 20 &&
       primaryEvBoot.probPositive < 0.25;
-    const k4Status: SemanticStatus =
-      primaryFilledPnls.length === 0 ? 'pending' : k4Kill ? 'kill' : k4Warn ? 'warn' : 'ok';
+    const k4Status: SemanticStatus = k4Kill
+      ? 'kill'
+      : primaryFilledPnls.length === 0
+        ? 'pending'
+        : k4Warn
+          ? 'warn'
+          : 'ok';
 
-    const k5Kill =
-      elapsedDays >= kCfg.triggersMinDays &&
-      primaryTrack.triggerCount < kCfg.triggersMinCount;
+    const k5Kill = coreKillById.get('K5_LOW_TRIGGERS')!.triggeredOrPassed;
     const expectedPacePerDay = kCfg.triggersMinCount / kCfg.triggersMinDays;
     const k5Warn =
       !k5Kill &&
       elapsedDays >= 3 &&
-      primaryTrack.triggerCount / elapsedDays < expectedPacePerDay * 1.15;
-    const k5Status: SemanticStatus =
-      elapsedDays === 0 ? 'pending' : k5Kill ? 'kill' : k5Warn ? 'warn' : 'ok';
+      primaryResolvedTriggerCount / elapsedDays < expectedPacePerDay * 1.15;
+    const k5Status: SemanticStatus = k5Kill
+      ? 'kill'
+      : elapsedDays === 0
+        ? 'pending'
+        : k5Warn
+          ? 'warn'
+          : 'ok';
 
-    const k6Kill =
-      syncSampleCount >= 100 && syncP95Ms !== null && syncP95Ms > kCfg.syncP95MaxMs;
+    const k6Kill = coreKillById.get('K6_SYNC_P95')!.triggeredOrPassed;
     const k6Warn = !k6Kill && syncP95Ms !== null && syncP95Ms > kCfg.syncP95MaxMs * 0.7;
-    const k6Status: SemanticStatus =
-      syncP95Ms === null ? 'pending' : k6Kill ? 'kill' : k6Warn ? 'warn' : 'ok';
+    const k6Status: SemanticStatus = k6Kill
+      ? 'kill'
+      : syncP95Ms === null
+        ? 'pending'
+        : k6Warn
+          ? 'warn'
+          : 'ok';
 
     const killSwitches: DashboardKillSwitch[] = [
       {
@@ -1713,8 +1780,8 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
             : `${primaryFilledPnls.length}/80`,
         thresholdText: 'CI上界 ≥ 0',
         detail:
-          primaryM5Gross.length > 0
-            ? `成交 ${primaryFilledPnls.length}/80 | m5 CI上=${m5Boot.ciHigh.toFixed(4)}`
+          primaryM5Gross.length > 0 || primaryM15Gross.length > 0
+            ? `成交 ${primaryFilledPnls.length}/80 | m5(n=${primaryM5Gross.length}) CI上=${Number.isFinite(m5Boot.ciHigh) ? m5Boot.ciHigh.toFixed(4) : '—'} | m15(n=${primaryM15Gross.length}) CI上=${Number.isFinite(m15Boot.ciHigh) ? m15Boot.ciHigh.toFixed(4) : '—'}`
             : `成交 ${primaryFilledPnls.length}/80`,
       },
       {
@@ -1752,9 +1819,9 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
         shortName: 'K5 低触发频次',
         rule: '14天主轨触发 < 30',
         status: k5Status,
-        valueText: `${primaryTrack.triggerCount}`,
+        valueText: `${primaryResolvedTriggerCount}`,
         thresholdText: '≥ 30 / 14d',
-        detail: `${elapsedDays}/14d | 触发 ${primaryTrack.triggerCount} 笔`,
+        detail: `${elapsedDays}/14d | 已结算触发 ${primaryResolvedTriggerCount} 笔`,
       },
       {
         id: 'K6_SYNC_P95',
@@ -1767,37 +1834,13 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
       },
     ];
 
-    const anyKill = killSwitches.some((k) => k.status === 'kill');
-    const pCfg = STRATEGY_SPEC_V2_1.decisionGates.canaryPromotion;
-    const shadow800 = signalsByTrack.SHADOW_LAT_800MS!;
-    const shadow800Ev =
-      shadow800.filledCount > 0 ? shadow800.cumulativePnl / shadow800.filledCount : null;
-    const allPromote =
-      !anyKill &&
-      elapsedDays >= pCfg.minDays &&
-      primaryFilledPnls.length >= pCfg.minFilledTrades &&
-      primaryEvBoot.probPositive >= pCfg.minEvPositiveProb &&
-      Number.isFinite(m5Boot.estimate) &&
-      m5Boot.estimate > 0 &&
-      Number.isFinite(m15Boot.estimate) &&
-      m15Boot.estimate > 0 &&
-      shadow800Ev !== null &&
-      shadow800Ev > pCfg.minShadow800msEv &&
-      gammaFit.gammaHatUnconstrained > pCfg.minGamma;
-
     const hasData =
       Boolean(liveRow) ||
       calRows.length > 0 ||
       primaryTrack.triggerCount > 0 ||
       syncSampleCount > 0;
 
-    const verdict: DashboardCalibration['verdict'] = !hasData
-      ? 'NO_DATA'
-      : anyKill
-        ? 'KILL'
-        : allPromote
-          ? 'PROMOTE_CANARY'
-          : 'CONTINUE_PAPER';
+    const verdict: DashboardCalibration['verdict'] = !hasData ? 'NO_DATA' : coreGates.verdict;
 
     const gammaStatus: SemanticStatus =
       gammaFit.trainRounds === 0

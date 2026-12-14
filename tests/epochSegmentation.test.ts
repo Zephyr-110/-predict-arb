@@ -15,18 +15,24 @@ import {
   evaluateSegmentedSlippageShadow,
   type SlippageShadowInputSignal,
 } from '../src/analytics/slippageShadow.ts';
+import { runDailyWalkForwardFreeze } from '../src/analytics/walkForward.ts';
 import {
   classifyEpochSegment,
+  computeCleanElapsedDays,
   EPOCH_DEPLOY_COMMIT,
   EPOCH_REASON,
   EPOCH_START_ISO,
   EPOCH_START_MS,
   EPOCH_START_UTC_ISO,
   isCleanEpochTs,
+  MIN_ROUNDS_PER_VALID_DAY,
+  MS_PER_DAY,
   REFERENCE_SEGMENT_LABEL,
 } from '../src/config/epoch.ts';
 import { computeSpecHash, STRATEGY_SPEC_V2_1 } from '../src/config/specV21.ts';
 import { readDashboardSnapshot } from '../src/dashboard/reader.ts';
+import { PaperTradingEngine } from '../src/engine/paperRunner.ts';
+import { createPriorFusionParams } from '../src/math/probability.ts';
 import { StrategyStore, toUtcDay } from '../src/storage/store.ts';
 
 function seedRoundWithSignalAndCal(params: {
@@ -356,8 +362,8 @@ describe('Sample Epoch Segmentation (2026-12-14T16:37:00+08:00 / deploy 57798da)
       assert.equal(cleanPrim.recentSignals.length, 1);
       assert.equal(cleanPrim.recentSignals[0]!.signalId, 'clean_exact_boundary_PRIMARY_500MS');
 
-      // Headline calibration: strictly 1 clean round (5 snapshots), 1 elapsed day (NOT 2!)
-      assert.equal(snap.calibration.elapsedDays, 1);
+      // Headline calibration: strictly 1 clean round (5 snapshots), 0 elapsed full days (only 10m after epoch; P1c never counts partial day!)
+      assert.equal(snap.calibration.elapsedDays, 0);
       assert.equal(snap.calibration.roundCount, 1);
       assert.equal(snap.calibration.snapshotCount, 5);
 
@@ -504,9 +510,9 @@ describe('Sample Epoch Segmentation (2026-12-14T16:37:00+08:00 / deploy 57798da)
         }
       }
 
-      // Add just 2 clean days (Dec 14 post-epoch + Dec 15) with healthy trades & fast sync
+      // Add 2 full valid clean days (>= MIN_ROUNDS_PER_VALID_DAY rounds/day) with healthy trades & fast sync
       for (let cd = 0; cd < 2; cd++) {
-        const cleanStart = EPOCH_START_MS + cd * 86_400_000;
+        const cleanStart = EPOCH_START_MS + cd * MS_PER_DAY;
         seedRoundWithSignalAndCal({
           store,
           roundId: `clean_d${cd}`,
@@ -521,6 +527,22 @@ describe('Sample Epoch Segmentation (2026-12-14T16:37:00+08:00 / deploy 57798da)
           mUStar: 0.5,
           pFinalUp: 0.7,
         });
+        for (let extra = 1; extra < MIN_ROUNDS_PER_VALID_DAY; extra++) {
+          const rs = cleanStart + extra * 300_000;
+          store.upsertRound({
+            roundId: `clean_d${cd}_pad_${extra}`,
+            marketId: `m_clean_d${cd}_pad_${extra}`,
+            symbol: 'BTCUSDT',
+            startsAtMs: rs,
+            endsAtMs: rs + 300_000,
+            s0: 100_000,
+            feeRateBps: 200,
+            delayMs: 150,
+            isRemovalLocked: true,
+            priceFeedProvider: 'CHAINLINK',
+            utcDay: toUtcDay(rs),
+          });
+        }
         for (let k = 0; k < 60; k++) {
           store.recordSyncTelemetry({
             tsMs: cleanStart + k * 1000,
@@ -535,7 +557,11 @@ describe('Sample Epoch Segmentation (2026-12-14T16:37:00+08:00 / deploy 57798da)
       }
       store.flushSyncTelemetry();
 
-      const report = evaluateDecisionGates(store, { bootstrapReplicates: 200, bootstrapSeed: 7 });
+      const report = evaluateDecisionGates(store, {
+        bootstrapReplicates: 200,
+        bootstrapSeed: 7,
+        nowMs: EPOCH_START_MS + 2 * MS_PER_DAY,
+      });
 
       // Day count strictly from epoch (2 clean days, NOT 27!)
       assert.equal(report.elapsedDays, 2);
@@ -669,5 +695,649 @@ describe('Sample Epoch Segmentation (2026-12-14T16:37:00+08:00 / deploy 57798da)
     assert.ok((cleanC.incremental.totalPnl ?? 0) > 0);
     assert.equal(refC.incremental.orderCount, 1);
     assert.ok((refC.incremental.totalPnl ?? 0) < 0);
+  });
+
+  it('6) P0 Regression: Pre-epoch dirty data + zero clean data => walkForward freeze outputs pure prior defaults with zero leak & invalidates stale 2026-12-14 daily_params', () => {
+    const store = new StrategyStore(':memory:');
+    try {
+      // Poison 10 pre-epoch days (Dec 4 .. Dec 13) with:
+      // - strong calibration bias + FLAT outcomes (would distort alpha, gamma, flatState)
+      // - 10 days of low sync lag samples (would freeze syncGateMs << 2000)
+      // - 60 momentum-tagged losing primary trades + 60 untagged winning trades (would enable momentumFirewall!)
+      for (let d = 0; d < 10; d++) {
+        const dayMs = Date.UTC(2026, 11, 4 + d, 0, 0, 0);
+        const utcDay = toUtcDay(dayMs);
+        for (let r = 0; r < 15; r++) {
+          const rStart = dayMs + r * 300_000;
+          const rid = `dirty_pre_d${d}_r${r}`;
+          const isFlat = r % 5 === 0;
+          const isTagged = r < 6;
+          const outcome: 'UP' | 'DOWN' | 'FLAT' = isFlat ? 'FLAT' : isTagged ? 'DOWN' : 'UP';
+          seedRoundWithSignalAndCal({
+            store,
+            roundId: rid,
+            startsAtMs: rStart,
+            t0Ms: rStart + 120_000,
+            outcome,
+            side: 'UP',
+            t0Ask: 0.45,
+            pContUp: outcome === 'UP' ? 0.92 : 0.08,
+            mUStar: 0.5,
+            pFinalUp: outcome === 'UP' ? 0.85 : 0.15,
+          });
+          // Mark first 6 signals per day as momentum-tagged losers to trip momentum firewall if leaked
+          if (isTagged) {
+            store.db
+              .prepare(`UPDATE trade_signals SET momentum_tagged = 1 WHERE signal_id = ?`)
+              .run(`${rid}_PRIMARY_500MS`);
+          }
+        }
+        for (let s = 0; s < 20; s++) {
+          store.recordSyncTelemetry({
+            tsMs: dayMs + s * 1000,
+            utcDay,
+            roundId: `dirty_pre_d${d}_r0`,
+            binanceTickAgeMs: 20,
+            predictBookAgeMs: 90,
+            crossFeedSkewMs: 90,
+            syncLagMs: 90,
+          });
+        }
+      }
+      store.flushSyncTelemetry();
+
+      // Inject a legacy pre-patch tainted daily_params row for 2026-12-14 (epoch_start_ms = NULL, frozen AFTER EPOCH_START_MS)
+      // AND a pre-epoch 2026-12-13 daily_params row
+      store.saveDailyParams({
+        utcDay: '2026-12-13',
+        frozenAtMs: Date.UTC(2026, 11, 13, 0, 0, 0),
+        alpha: 0.25,
+        gamma: 0.91,
+        gammaSe: 0.05,
+        gammaProbGt010: 0.999,
+        flatNearAlpha: 12,
+        flatNearBeta: 110,
+        flatFarAlpha: 8,
+        flatFarBeta: 120,
+        syncGateMs: 320,
+        syncGateFrozen: true,
+        momentumFirewallEnabled: true,
+        momentumTaggedN: 60,
+        momentumDiffUsd: 0.45,
+        trainRounds: 150,
+        epochStartMs: null,
+      });
+      store.saveDailyParams({
+        utcDay: '2026-12-14',
+        frozenAtMs: EPOCH_START_MS + 60_000, // after epochStartMs, simulating pre-patch startup on Dec 14!
+        alpha: 0.31,
+        gamma: 0.88,
+        gammaSe: 0.06,
+        gammaProbGt010: 0.999,
+        flatNearAlpha: 15,
+        flatNearBeta: 120,
+        flatFarAlpha: 10,
+        flatFarBeta: 130,
+        syncGateMs: 350,
+        syncGateFrozen: true,
+        momentumFirewallEnabled: true,
+        momentumTaggedN: 60,
+        momentumDiffUsd: 0.5,
+        trainRounds: 150,
+        epochStartMs: null, // pre-patch row has no clean epoch stamp!
+      });
+
+      const priors = createPriorFusionParams();
+      const pCfg = STRATEGY_SPEC_V2_1.probability;
+
+      // 1) PaperTradingEngine constructed directly MUST ignore untagged/tainted 2026-12-14 row and fall back to prior defaults
+      const directEngine = new PaperTradingEngine(store, {
+        persistLiveState: false,
+        nowMs: EPOCH_START_MS + 120_000,
+      });
+      assert.deepEqual(directEngine['fusionParams'], priors);
+      assert.equal(directEngine['activeSyncGateMs'], STRATEGY_SPEC_V2_1.trigger.syncGateHardCapMs);
+      assert.equal(directEngine['momentumFirewallEnabled'], false);
+
+      // 2) Even WITHOUT invalidation, UTC rollover freeze for 2026-12-15 ignores tainted 2026-12-14 row & all pre-epoch data!
+      const rolloverWithoutInvalidate = runDailyWalkForwardFreeze(
+        store,
+        '2026-12-15',
+        EPOCH_START_MS + MS_PER_DAY,
+      );
+      assert.equal(rolloverWithoutInvalidate.record.alpha, pCfg.alphaPriorMean);
+      assert.equal(rolloverWithoutInvalidate.record.gamma, pCfg.gammaPriorMean);
+      assert.equal(rolloverWithoutInvalidate.record.flatNearAlpha, pCfg.flatPriorAlpha);
+      assert.equal(rolloverWithoutInvalidate.record.flatNearBeta, pCfg.flatPriorBeta);
+      assert.equal(rolloverWithoutInvalidate.record.flatFarAlpha, pCfg.flatPriorAlpha);
+      assert.equal(rolloverWithoutInvalidate.record.flatFarBeta, pCfg.flatPriorBeta);
+      assert.equal(
+        rolloverWithoutInvalidate.record.syncGateMs,
+        STRATEGY_SPEC_V2_1.trigger.syncGateHardCapMs,
+      );
+      assert.equal(rolloverWithoutInvalidate.record.syncGateFrozen, false);
+      assert.equal(rolloverWithoutInvalidate.record.momentumFirewallEnabled, false);
+      assert.equal(rolloverWithoutInvalidate.record.momentumTaggedN, 0);
+      assert.equal(rolloverWithoutInvalidate.record.momentumDiffUsd, null);
+      assert.equal(rolloverWithoutInvalidate.record.trainRounds, 0);
+      assert.equal(rolloverWithoutInvalidate.record.epochStartMs, EPOCH_START_MS);
+
+      // 3) Startup invalidation purges tainted 2026-12-14 row and recomputes clean prior defaults
+      const deletedCount = store.invalidateStaleDailyParams(EPOCH_START_MS);
+      assert.equal(deletedCount, 1);
+
+      const startupFreeze = runDailyWalkForwardFreeze(store, '2026-12-14', EPOCH_START_MS + 180_000);
+      assert.equal(startupFreeze.record.alpha, pCfg.alphaPriorMean);
+      assert.equal(startupFreeze.record.gamma, pCfg.gammaPriorMean);
+      assert.equal(startupFreeze.record.flatNearAlpha, pCfg.flatPriorAlpha);
+      assert.equal(startupFreeze.record.flatNearBeta, pCfg.flatPriorBeta);
+      assert.equal(startupFreeze.record.flatFarAlpha, pCfg.flatPriorAlpha);
+      assert.equal(startupFreeze.record.flatFarBeta, pCfg.flatPriorBeta);
+      assert.equal(startupFreeze.record.syncGateMs, STRATEGY_SPEC_V2_1.trigger.syncGateHardCapMs);
+      assert.equal(startupFreeze.record.syncGateFrozen, false);
+      assert.equal(startupFreeze.record.momentumFirewallEnabled, false);
+      assert.equal(startupFreeze.record.trainRounds, 0);
+      assert.equal(startupFreeze.record.epochStartMs, EPOCH_START_MS);
+    } finally {
+      store.close();
+    }
+  });
+
+  it('7) P1a Regression: Whole-round attribution assigns straddling round (starts_at_ms < EPOCH_START_MS, captured/t0 >= EPOCH_START_MS) strictly to reference segment everywhere', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'epoch-p1a-'));
+    const dbPath = join(dir, 'straddle.sqlite');
+    const store = new StrategyStore(dbPath);
+    try {
+      // Round starts 2 minutes BEFORE epoch, but calibration snapshots & trade signal occur AFTER epoch!
+      seedRoundWithSignalAndCal({
+        store,
+        roundId: 'straddle_round',
+        startsAtMs: EPOCH_START_MS - 120_000,
+        t0Ms: EPOCH_START_MS + 45_000, // strictly AFTER EPOCH_START_MS!
+        outcome: 'DOWN',
+        side: 'UP',
+        t0Ask: 0.55,
+        fillL2AsksJson: JSON.stringify([[0.55, 50]]),
+        markout5sGross: -0.1,
+        markout15sGross: -0.15,
+        pContUp: 0.9,
+        mUStar: 0.4,
+        pFinalUp: 0.85,
+      });
+
+      // Store queries with cleanFilter must return ZERO rows for straddling round
+      assert.equal(store.getResolvedCalibrationRows(undefined, { minTsMs: EPOCH_START_MS }).length, 0);
+      assert.equal(store.getResolvedTrades(undefined, undefined, { minTsMs: EPOCH_START_MS }).length, 0);
+      assert.equal(
+        store.getResolvedCalibrationRows(undefined, { maxTsMsExclusive: EPOCH_START_MS }).length,
+        5,
+      );
+      assert.equal(
+        store.getResolvedTrades('PRIMARY_500MS', undefined, { maxTsMsExclusive: EPOCH_START_MS })
+          .length,
+        1,
+      );
+
+      // Walk-forward freeze for next day must see 0 clean training rounds
+      const wf = runDailyWalkForwardFreeze(store, '2026-12-15', EPOCH_START_MS + MS_PER_DAY);
+      assert.equal(wf.record.trainRounds, 0);
+      assert.equal(wf.record.gamma, STRATEGY_SPEC_V2_1.probability.gammaPriorMean);
+
+      // Decision gates must report 0 clean cal/trades and 1 reference round/trade
+      const report = evaluateDecisionGates(store, {
+        bootstrapReplicates: 200,
+        nowMs: EPOCH_START_MS + MS_PER_DAY,
+      });
+      assert.equal(report.calibration.roundCount, 0);
+      assert.equal(report.primaryTriggerCount, 0);
+      assert.equal(report.filledPrimaryCount, 0);
+      assert.equal(report.referenceSegment.calibrationRoundCount, 1);
+      assert.equal(report.referenceSegment.primaryTriggerCount, 1);
+
+      // Dashboard reader must assign ALL of straddling round's snapshots, signals, and shadows to reference
+      const snap = readDashboardSnapshot({
+        dbPath,
+        jsonlDir: join(dir, 'none'),
+        nowMs: EPOCH_START_MS + MS_PER_DAY,
+        bootstrapReplicates: 200,
+      });
+      assert.equal(snap.epoch.cleanRoundCount, 0);
+      assert.equal(snap.epoch.cleanSignalCount, 0);
+      assert.equal(snap.epoch.referenceRoundCount, 1);
+      assert.equal(snap.epoch.referenceSignalCount, 1);
+      assert.equal(snap.calibration.roundCount, 0);
+      assert.equal(snap.signalsByTrack.PRIMARY_500MS!.triggerCount, 0);
+      assert.equal(snap.slippageShadow.eligibleTriggerCount, 0);
+      assert.equal(snap.fixedNotionalShadow.eligibleCount, 0);
+
+      assert.equal(snap.referenceSegment.roundCount, 1);
+      assert.equal(snap.referenceSegment.calibration.roundCount, 1);
+      assert.equal(snap.referenceSegment.calibration.snapshotCount, 5);
+      assert.equal(snap.referenceSegment.signalsByTrack.PRIMARY_500MS!.triggerCount, 1);
+      assert.equal(snap.referenceSegment.slippageShadow.eligibleTriggerCount, 1);
+      assert.equal(snap.referenceSegment.fixedNotionalShadow.eligibleCount, 1);
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('8) P1c Regression: elapsedDays uses floor((nowMs - EPOCH_START_MS)/86400000) + min rounds/day validity consistently in reader and decisionGates', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'epoch-p1c-'));
+    const dbPath = join(dir, 'elapsed.sqlite');
+    const store = new StrategyStore(dbPath);
+    try {
+      // Direct unit check on computeCleanElapsedDays:
+      // Day 0: 144 rounds (valid), Day 1: 143 rounds (down/partial -> invalid), Day 2: 200 rounds (valid), Day 3 (in-progress partial): 280 rounds
+      const starts: number[] = [];
+      for (let i = 0; i < 144; i++) starts.push(EPOCH_START_MS + i * 300_000);
+      for (let i = 0; i < 143; i++) starts.push(EPOCH_START_MS + MS_PER_DAY + i * 300_000);
+      for (let i = 0; i < 200; i++) starts.push(EPOCH_START_MS + 2 * MS_PER_DAY + i * 300_000);
+      for (let i = 0; i < 280; i++) starts.push(EPOCH_START_MS + 3 * MS_PER_DAY + i * 300_000);
+
+      // 23h59m after epoch -> 0 full days even though Day 0 has 144 rounds!
+      assert.equal(
+        computeCleanElapsedDays(starts, { nowMs: EPOCH_START_MS + MS_PER_DAY - 1000 }).elapsedDays,
+        0,
+      );
+      // Exactly 24h after epoch -> Day 0 complete & valid => 1
+      assert.equal(
+        computeCleanElapsedDays(starts, { nowMs: EPOCH_START_MS + MS_PER_DAY }).elapsedDays,
+        1,
+      );
+      // 48h after epoch -> Day 1 only had 143 (< 144) rounds => still 1!
+      assert.equal(
+        computeCleanElapsedDays(starts, { nowMs: EPOCH_START_MS + 2 * MS_PER_DAY }).elapsedDays,
+        1,
+      );
+      // 72h + 23h after epoch -> Day 0 valid, Day 1 invalid, Day 2 valid, Day 3 incomplete => 2!
+      assert.equal(
+        computeCleanElapsedDays(starts, { nowMs: EPOCH_START_MS + 4 * MS_PER_DAY - 1000 })
+          .elapsedDays,
+        2,
+      );
+
+      // Persist the exact same rounds to SQLite and verify reader vs decisionGates match identically
+      for (let idx = 0; idx < starts.length; idx++) {
+        const s = starts[idx]!;
+        store.upsertRound({
+          roundId: `p1c_r_${idx}`,
+          marketId: `m_${idx}`,
+          symbol: 'BTCUSDT',
+          startsAtMs: s,
+          endsAtMs: s + 300_000,
+          s0: 100_000,
+          feeRateBps: 200,
+          delayMs: 150,
+          priceFeedProvider: 'CHAINLINK',
+          utcDay: toUtcDay(s),
+        });
+      }
+
+      const checkNow = EPOCH_START_MS + 4 * MS_PER_DAY - 1000;
+      const report = evaluateDecisionGates(store, { nowMs: checkNow, bootstrapReplicates: 100 });
+      const snap = readDashboardSnapshot({
+        dbPath,
+        jsonlDir: join(dir, 'none'),
+        nowMs: checkNow,
+        bootstrapReplicates: 100,
+      });
+      assert.equal(report.elapsedDays, 2);
+      assert.equal(snap.calibration.elapsedDays, 2);
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('9) P1b Regression: readDashboardSnapshot vs evaluateDecisionGates produce IDENTICAL gate states (K1-K6 & verdict) across K2, K5, and P5 edge cases', () => {
+    const assertGatesIdentical = (dbPath: string, store: StrategyStore, nowMs: number, label: string) => {
+      const report = evaluateDecisionGates(store, {
+        nowMs,
+        bootstrapReplicates: 300,
+        bootstrapSeed: STRATEGY_SPEC_V2_1.decisionGates.bootstrapSeed,
+      });
+      const snap = readDashboardSnapshot({
+        dbPath,
+        jsonlDir: join(dbPath, '..', 'none'),
+        nowMs,
+        bootstrapReplicates: 300,
+      });
+
+      assert.equal(
+        snap.calibration.elapsedDays,
+        report.elapsedDays,
+        `${label}: elapsedDays mismatch`,
+      );
+      assert.equal(snap.calibration.verdict, report.verdict, `${label}: verdict mismatch`);
+      assert.equal(snap.calibration.killSwitches.length, report.killSwitches.length);
+      for (const rk of report.killSwitches) {
+        const dk = snap.calibration.killSwitches.find((k) => k.id === rk.id)!;
+        assert.equal(
+          dk.status === 'kill',
+          rk.triggeredOrPassed,
+          `${label}: gate ${rk.id} kill state mismatch (reader=${dk.status}, gates=${rk.triggeredOrPassed})`,
+        );
+      }
+      return { report, snap };
+    };
+
+    // --- Case A: K2 drift trap (85 filled trades, but only 20 have markout samples < 80) ---
+    {
+      const dir = mkdtempSync(join(tmpdir(), 'epoch-p1b-k2-'));
+      const dbPath = join(dir, 'k2.sqlite');
+      const store = new StrategyStore(dbPath);
+      try {
+        for (let i = 0; i < 85; i++) {
+          const rs = EPOCH_START_MS + i * 300_000;
+          seedRoundWithSignalAndCal({
+            store,
+            roundId: `k2_r_${i}`,
+            startsAtMs: rs,
+            t0Ms: rs + 120_000,
+            outcome: 'UP',
+            side: 'UP',
+            t0Ask: 0.45,
+            // Only first 20 trades have negative markouts (< 80 threshold!); remaining 65 have null markout
+            markout5sGross: i < 20 ? -0.08 : undefined,
+            markout15sGross: i < 20 ? -0.09 : undefined,
+          });
+        }
+        const { report, snap } = assertGatesIdentical(
+          dbPath,
+          store,
+          EPOCH_START_MS + MS_PER_DAY,
+          'Case A (K2 m5/m15 < 80)',
+        );
+        assert.equal(
+          report.killSwitches.find((k) => k.id === 'K2_MARKOUT_FAST_KILL')!.triggeredOrPassed,
+          false,
+        );
+        assert.notEqual(
+          snap.calibration.killSwitches.find((k) => k.id === 'K2_MARKOUT_FAST_KILL')!.status,
+          'kill',
+        );
+        assert.equal(report.verdict, 'CONTINUE_PAPER');
+      } finally {
+        store.close();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+
+    // --- Case B: K5 drift trap (14 valid days, 20 resolved primary triggers + 15 UNRESOLVED primary triggers = 35 total) ---
+    {
+      const dir = mkdtempSync(join(tmpdir(), 'epoch-p1b-k5-'));
+      const dbPath = join(dir, 'k5.sqlite');
+      const store = new StrategyStore(dbPath);
+      try {
+        for (let d = 0; d < 14; d++) {
+          const dayStart = EPOCH_START_MS + d * MS_PER_DAY;
+          for (let r = 0; r < MIN_ROUNDS_PER_VALID_DAY; r++) {
+            const rs = dayStart + r * 300_000;
+            store.upsertRound({
+              roundId: `k5_d${d}_r${r}`,
+              marketId: `m_k5_d${d}_r${r}`,
+              symbol: 'BTCUSDT',
+              startsAtMs: rs,
+              endsAtMs: rs + 300_000,
+              s0: 100_000,
+              feeRateBps: 200,
+              delayMs: 150,
+              priceFeedProvider: 'CHAINLINK',
+              utcDay: toUtcDay(rs),
+            });
+          }
+        }
+        // 20 resolved primary triggers (< 30)
+        for (let i = 0; i < 20; i++) {
+          const d = i % 14;
+          const rs = EPOCH_START_MS + d * MS_PER_DAY + (i + 1) * 300_000;
+          seedRoundWithSignalAndCal({
+            store,
+            roundId: `k5_d${d}_r${i + 1}`,
+            startsAtMs: rs,
+            t0Ms: rs + 120_000,
+            outcome: 'UP',
+            side: 'UP',
+            t0Ask: 0.45,
+          });
+        }
+        // 15 UNRESOLVED primary triggers (total triggers = 35 >= 30, but resolved = 20 < 30 -> K5 MUST KILL!)
+        for (let u = 0; u < 15; u++) {
+          const rs = EPOCH_START_MS + 13 * MS_PER_DAY + (u + 30) * 300_000;
+          const rid = `k5_d13_r${u + 30}`;
+          store.insertTradeSignal({
+            signalId: `${rid}_PRIMARY_500MS`,
+            roundId: rid,
+            marketId: `m_${rid}`,
+            utcDay: toUtcDay(rs),
+            track: 'PRIMARY_500MS',
+            isPrimary: true,
+            excluded: false,
+            exclusionReasons: [],
+            momentumTagged: false,
+            momentumBlocked: false,
+            spotRet10s: 0,
+            spotRet30s: 0,
+            edgeThreshold: 0.02,
+            latencyMs: 500,
+            bumpDelayMs: 150,
+            t0Ms: rs + 120_000,
+            remainingSec: 150,
+            side: 'UP',
+            qShares: 1,
+            t0Bid: 0.49,
+            t0Ask: 0.5,
+            t0Mid: 0.495,
+            t0MStar: 0.495,
+            t0Spread: 0.01,
+            t0DepthUsd: 100,
+            t0VwapAsk: 0.5,
+            t0Cost0: 0.51,
+            pFinal: 0.6,
+            netEdge: 0.09,
+            deltaLogit: 0.25,
+            syncLagMs: 50,
+          });
+        }
+
+        const { report, snap } = assertGatesIdentical(
+          dbPath,
+          store,
+          EPOCH_START_MS + 14 * MS_PER_DAY,
+          'Case B (K5 resolved-only triggers)',
+        );
+        assert.equal(
+          report.killSwitches.find((k) => k.id === 'K5_LOW_TRIGGERS')!.triggeredOrPassed,
+          true,
+        );
+        assert.equal(
+          snap.calibration.killSwitches.find((k) => k.id === 'K5_LOW_TRIGGERS')!.status,
+          'kill',
+        );
+        assert.equal(report.verdict, 'KILL');
+        assert.equal(snap.calibration.verdict, 'KILL');
+      } finally {
+        store.close();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+
+    // --- Case C: P5 drift trap (P1..P4 & P6 pass, SHADOW_LAT_800MS has 10 losing resolved fills + 30 UNSETTLED fills) ---
+    {
+      const dir = mkdtempSync(join(tmpdir(), 'epoch-p1b-p5-'));
+      const dbPath = join(dir, 'p5.sqlite');
+      const store = new StrategyStore(dbPath);
+      try {
+        // 21 valid days with 144 rounds/day; 15 winning primary trades/day (= 315 filled primary wins, gamma >> 0.15)
+        for (let d = 0; d < 21; d++) {
+          const dayStart = EPOCH_START_MS + d * MS_PER_DAY;
+          for (let r = 0; r < MIN_ROUNDS_PER_VALID_DAY; r++) {
+            const rs = dayStart + r * 300_000;
+            const rid = `p5_d${d}_r${r}`;
+            if (r < 15) {
+              const outcome: 'UP' | 'DOWN' = r % 2 === 0 ? 'UP' : 'DOWN';
+              seedRoundWithSignalAndCal({
+                store,
+                roundId: rid,
+                startsAtMs: rs,
+                t0Ms: rs + 120_000,
+                outcome,
+                side: outcome,
+                t0Ask: 0.45,
+                markout5sGross: 0.04,
+                markout15sGross: 0.05,
+                pContUp: outcome === 'UP' ? 0.85 : 0.15,
+                mUStar: 0.5,
+                pFinalUp: outcome === 'UP' ? 0.75 : 0.25,
+              });
+            } else {
+              store.upsertRound({
+                roundId: rid,
+                marketId: `m_${rid}`,
+                symbol: 'BTCUSDT',
+                startsAtMs: rs,
+                endsAtMs: rs + 300_000,
+                s0: 100_000,
+                feeRateBps: 200,
+                delayMs: 150,
+                priceFeedProvider: 'CHAINLINK',
+                utcDay: toUtcDay(rs),
+              });
+            }
+          }
+          for (let s = 0; s < 10; s++) {
+            store.recordSyncTelemetry({
+              tsMs: dayStart + s * 1000,
+              utcDay: toUtcDay(dayStart),
+              roundId: `p5_d${d}_r0`,
+              binanceTickAgeMs: 20,
+              predictBookAgeMs: 80,
+              crossFeedSkewMs: 80,
+              syncLagMs: 80,
+            });
+          }
+        }
+        store.flushSyncTelemetry();
+
+        // Add 10 RESOLVED SHADOW_LAT_800MS fills with pnl = -0.01 (EV = -0.01 <= -0.005 => P5 MUST FAIL!)
+        for (let i = 0; i < 10; i++) {
+          const rid = `p5_d0_r${i + 20}`;
+          const rs = EPOCH_START_MS + (i + 20) * 300_000;
+          const sigId = `${rid}_SHADOW_LAT_800MS`;
+          store.insertTradeSignal({
+            signalId: sigId,
+            roundId: rid,
+            marketId: `m_${rid}`,
+            utcDay: toUtcDay(rs),
+            track: 'SHADOW_LAT_800MS',
+            isPrimary: false,
+            excluded: false,
+            exclusionReasons: [],
+            momentumTagged: false,
+            momentumBlocked: false,
+            spotRet10s: 0,
+            spotRet30s: 0,
+            edgeThreshold: 0.02,
+            latencyMs: 800,
+            bumpDelayMs: 150,
+            t0Ms: rs + 120_000,
+            remainingSec: 150,
+            side: 'UP',
+            qShares: 1,
+            t0Bid: 0.5,
+            t0Ask: 0.51,
+            t0Mid: 0.505,
+            t0MStar: 0.505,
+            t0Spread: 0.01,
+            t0DepthUsd: 100,
+            t0VwapAsk: 0.51,
+            t0Cost0: 0.51,
+            pFinal: 0.6,
+            netEdge: 0.08,
+            deltaLogit: 0.25,
+            syncLagMs: 80,
+          });
+          store.updateTradeFill({
+            signalId: sigId,
+            fillAtMs: rs + 120_800,
+            fillFraction: 1,
+            filledShares: 1,
+            vwapFill: 0.51,
+            costFill: 0.51,
+            costFillByLevel: 0.51,
+          });
+          // Resolve as FLAT (0.5 payout - 0.51 cost = -0.01 PnL per trade!)
+          store.resolveRound(rid, 100_000, 'FLAT', rs + 301_000);
+        }
+
+        // Add 30 UNSETTLED SHADOW_LAT_800MS fills (resolved = 0, fillFraction = 1, pnl_primary = null).
+        // Old reader divided (-0.10) / (10 + 30) = -0.0025 > -0.005 and WRONGLY promoted to PROMOTE_CANARY!
+        for (let u = 0; u < 30; u++) {
+          const rid = `p5_d20_r${u + 20}`;
+          const rs = EPOCH_START_MS + 20 * MS_PER_DAY + (u + 20) * 300_000;
+          const sigId = `${rid}_SHADOW_LAT_800MS`;
+          store.insertTradeSignal({
+            signalId: sigId,
+            roundId: rid,
+            marketId: `m_${rid}`,
+            utcDay: toUtcDay(rs),
+            track: 'SHADOW_LAT_800MS',
+            isPrimary: false,
+            excluded: false,
+            exclusionReasons: [],
+            momentumTagged: false,
+            momentumBlocked: false,
+            spotRet10s: 0,
+            spotRet30s: 0,
+            edgeThreshold: 0.02,
+            latencyMs: 800,
+            bumpDelayMs: 150,
+            t0Ms: rs + 120_000,
+            remainingSec: 150,
+            side: 'UP',
+            qShares: 1,
+            t0Bid: 0.5,
+            t0Ask: 0.51,
+            t0Mid: 0.505,
+            t0MStar: 0.505,
+            t0Spread: 0.01,
+            t0DepthUsd: 100,
+            t0VwapAsk: 0.51,
+            t0Cost0: 0.51,
+            pFinal: 0.6,
+            netEdge: 0.08,
+            deltaLogit: 0.25,
+            syncLagMs: 80,
+          });
+          store.updateTradeFill({
+            signalId: sigId,
+            fillAtMs: rs + 120_800,
+            fillFraction: 1,
+            filledShares: 1,
+            vwapFill: 0.51,
+            costFill: 0.51,
+            costFillByLevel: 0.51,
+          });
+        }
+
+        const { report, snap } = assertGatesIdentical(
+          dbPath,
+          store,
+          EPOCH_START_MS + 21 * MS_PER_DAY,
+          'Case C (P5 unsettled fills excluded from shadow800Ev denominator)',
+        );
+        assert.ok(Math.abs((report.shadow800msEv ?? 0) - -0.01) < 1e-9);
+        assert.equal(
+          report.canaryPromotionGates.find((g) => g.id === 'P5_SHADOW_800MS_EV')!.triggeredOrPassed,
+          false,
+        );
+        assert.equal(report.verdict, 'CONTINUE_PAPER');
+        assert.equal(snap.calibration.verdict, 'CONTINUE_PAPER');
+      } finally {
+        store.close();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
   });
 });
