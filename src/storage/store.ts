@@ -371,6 +371,15 @@ export class StrategyStore {
   private stmtSaveDailyParams!: StatementSync;
   private stmtUpsertCheckpoint!: StatementSync;
   private stmtLoadCheckpoint!: StatementSync;
+  private stmtResolveRound!: StatementSync;
+  private stmtResolveCal!: StatementSync;
+  private stmtSelectRoundSigs!: StatementSync;
+  private stmtResolveSig!: StatementSync;
+  private stmtCheckpointPassive!: StatementSync;
+  private stmtCheckpointTruncate!: StatementSync;
+  private stmtMarkRoundExpired!: StatementSync;
+  private stmtIsRoundSettled!: StatementSync;
+  private stmtObservedDays!: StatementSync;
 
   constructor(dbPath: string, options?: StrategyStoreOptions) {
     this.dbPath = dbPath;
@@ -853,6 +862,45 @@ export class StrategyStore {
       FROM engine_state_checkpoint
       WHERE id = 1
     `);
+
+    this.stmtResolveRound = this.db.prepare(`
+      UPDATE rounds
+      SET end_price = ?, outcome = ?, resolved_at_ms = ?, settlement_basis_residual_bps = ?
+      WHERE round_id = ?
+    `);
+
+    this.stmtResolveCal = this.db.prepare(`
+      UPDATE calibration_snapshots
+      SET outcome = ?, y_up = ?, y_dn = ?, y_up_flat05 = ?, y_dn_flat05 = ?
+      WHERE round_id = ?
+    `);
+
+    this.stmtSelectRoundSigs = this.db.prepare(`
+      SELECT signal_id, side, fill_fraction, cost_fill
+      FROM trade_signals
+      WHERE round_id = ?
+    `);
+
+    this.stmtResolveSig = this.db.prepare(`
+      UPDATE trade_signals
+      SET outcome = ?, pnl_flat0 = ?, pnl_flat05 = ?, pnl_primary = ?, resolved = 1
+      WHERE signal_id = ?
+    `);
+
+    this.stmtCheckpointPassive = this.db.prepare(`PRAGMA wal_checkpoint(PASSIVE)`);
+    this.stmtCheckpointTruncate = this.db.prepare(`PRAGMA wal_checkpoint(TRUNCATE)`);
+
+    this.stmtMarkRoundExpired = this.db.prepare(`
+      UPDATE rounds SET settlement_expired_at_ms = ? WHERE round_id = ? AND outcome IS NULL
+    `);
+
+    this.stmtIsRoundSettled = this.db.prepare(`
+      SELECT outcome FROM rounds WHERE round_id = ?
+    `);
+
+    this.stmtObservedDays = this.db.prepare(`
+      SELECT DISTINCT utc_day FROM rounds ORDER BY utc_day ASC
+    `);
   }
 
   /**
@@ -866,7 +914,8 @@ export class StrategyStore {
     if (this.dbPath === ':memory:') {
       return { busy: 0, log: 0, checkpointed: 0 };
     }
-    const row = this.db.prepare(`PRAGMA wal_checkpoint(${mode})`).get() as
+    const stmt = mode === 'TRUNCATE' ? this.stmtCheckpointTruncate : this.stmtCheckpointPassive;
+    const row = stmt.get() as
       | { busy?: number; log?: number; checkpointed?: number }
       | undefined;
     return {
@@ -1356,36 +1405,15 @@ export class StrategyStore {
 
     this.db.exec('BEGIN');
     try {
-      this.db
-        .prepare(
-          `UPDATE rounds SET end_price = ?, outcome = ?, resolved_at_ms = ?, settlement_basis_residual_bps = ? WHERE round_id = ?`,
-        )
-        .run(endPrice, outcome, resolvedAtMs, settlementBasisResidualBps, roundId);
+      this.stmtResolveRound.run(endPrice, outcome, resolvedAtMs, settlementBasisResidualBps, roundId);
+      this.stmtResolveCal.run(outcome, yUp, yDn, yUpFlat05, yDnFlat05, roundId);
 
-      this.db
-        .prepare(
-          `UPDATE calibration_snapshots
-           SET outcome = ?, y_up = ?, y_dn = ?, y_up_flat05 = ?, y_dn_flat05 = ?
-           WHERE round_id = ?`,
-        )
-        .run(outcome, yUp, yDn, yUpFlat05, yDnFlat05, roundId);
-
-      const signals = this.db
-        .prepare(
-          `SELECT signal_id, side, fill_fraction, cost_fill FROM trade_signals WHERE round_id = ?`,
-        )
-        .all(roundId) as Array<{
+      const signals = this.stmtSelectRoundSigs.all(roundId) as Array<{
         signal_id: string;
         side: Side;
         fill_fraction: number | null;
         cost_fill: number | null;
       }>;
-
-      const updateSig = this.db.prepare(`
-        UPDATE trade_signals
-        SET outcome = ?, pnl_flat0 = ?, pnl_flat05 = ?, pnl_primary = ?, resolved = 1
-        WHERE signal_id = ?
-      `);
 
       for (const s of signals) {
         // P1-6: If fill_fraction is NULL (missing book data), keep PnL NULL (never coerce to 0!)
@@ -1395,7 +1423,7 @@ export class StrategyStore {
           this.flatPayoutPrimary === 0.5
             ? pnl05
             : computeTradePnl(s.fill_fraction, s.cost_fill, outcome, s.side, this.flatPayoutPrimary);
-        updateSig.run(outcome, pnl0, pnl05, pnlPrimary, s.signal_id);
+        this.stmtResolveSig.run(outcome, pnl0, pnl05, pnlPrimary, s.signal_id);
       }
 
       this.db.exec('COMMIT');
@@ -1587,9 +1615,7 @@ export class StrategyStore {
   }
 
   public getObservedUtcDays(): string[] {
-    const rows = this.db
-      .prepare(`SELECT DISTINCT utc_day FROM rounds ORDER BY utc_day ASC`)
-      .all() as Array<{ utc_day: string }>;
+    const rows = this.stmtObservedDays.all() as Array<{ utc_day: string }>;
     return rows.map((r) => String(r.utc_day));
   }
 
@@ -1636,20 +1662,14 @@ export class StrategyStore {
    * cleanly without fabricating a fake `outcome`.
    */
   public markRoundSettlementExpired(roundId: string, expiredAtMs: number): void {
-    this.db
-      .prepare(
-        `UPDATE rounds SET settlement_expired_at_ms = ? WHERE round_id = ? AND outcome IS NULL`,
-      )
-      .run(expiredAtMs, roundId);
+    this.stmtMarkRoundExpired.run(expiredAtMs, roundId);
   }
 
   /**
    * Check whether a round already has a finalized outcome (prevents duplicate settlement).
    */
   public isRoundSettled(roundId: string): boolean {
-    const row = this.db
-      .prepare(`SELECT outcome FROM rounds WHERE round_id = ?`)
-      .get(roundId) as { outcome: string | null } | undefined;
+    const row = this.stmtIsRoundSettled.get(roundId) as { outcome: string | null } | undefined;
     return row !== undefined && row.outcome !== null;
   }
 

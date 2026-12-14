@@ -7,7 +7,7 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=/opt/predict-arb
 EnvironmentFile=/opt/predict-arb/.env
-ExecStart=/usr/bin/env node --max-old-space-size=320 /opt/predict-arb/src/scripts/paper.ts
+ExecStart=/usr/bin/env node --max-old-space-size=320 --max-semi-space-size=16 /opt/predict-arb/src/scripts/paper.ts
 Restart=always
 RestartSec=5
 MemoryHigh=420M

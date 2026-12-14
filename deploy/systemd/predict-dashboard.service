@@ -10,7 +10,7 @@ WorkingDirectory=/opt/predict-arb
 EnvironmentFile=-/opt/predict-arb/.env
 Environment=DASHBOARD_HOST=127.0.0.1
 Environment=DASHBOARD_PORT=8788
-ExecStart=/usr/bin/env node --max-old-space-size=160 /opt/predict-arb/src/scripts/dashboard.ts
+ExecStart=/usr/bin/env node --max-old-space-size=160 --max-semi-space-size=8 /opt/predict-arb/src/scripts/dashboard.ts
 Restart=always
 RestartSec=3
 MemoryHigh=200M

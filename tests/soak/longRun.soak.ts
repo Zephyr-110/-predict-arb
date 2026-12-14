@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
+import v8 from 'node:v8';
 import { runDailyWalkForwardFreeze } from '../../src/analytics/walkForward.ts';
 import { readDashboardSnapshot } from '../../src/dashboard/reader.ts';
 import { createNonReentrantRunner } from '../../src/engine/paperGuards.ts';
@@ -42,6 +43,8 @@ interface DaySample {
   day: number;
   rounds: number;
   heapUsedBytes: number;
+  heapTotalBytes: number;
+  newSpaceBytes: number;
   rssBytes: number;
   activeResources: number;
   walBytes: number;
@@ -363,20 +366,17 @@ describe('7-Day (2016-Round) Pre-Merge Soak Gate', () => {
           completedRounds++;
         }
 
-        // Flush JSONL, run passive WAL checkpoint, exercise dashboard reader, and take GC memory sample
+        // Flush JSONL, run passive WAL checkpoint, and take GC memory sample for the paper process
         await store.flushJsonl();
         store.checkpointWal('PASSIVE');
-        const dash = readDashboardSnapshot({
-          dbPath,
-          jsonlDir,
-          nowMs: prevEndsAtMs + 1000,
-          bootstrapReplicates: 100,
-        });
-        assert.equal(dash.dbReadable, true);
 
         gcFn();
         gcFn();
         const mem = process.memoryUsage();
+        const newSpaceBytes = v8
+          .getHeapSpaceStatistics()
+          .filter((s) => s.space_name === 'new_space')
+          .reduce((acc, s) => acc + s.space_size, 0);
         const bookStats = engine.bookBuffer.getStats();
         const spotStats = engine.spotBuffer.getStats();
         const volSnap = engine.volatility.getSnapshot();
@@ -391,6 +391,8 @@ describe('7-Day (2016-Round) Pre-Merge Soak Gate', () => {
           day: day + 1,
           rounds: completedRounds,
           heapUsedBytes: mem.heapUsed,
+          heapTotalBytes: mem.heapTotal,
+          newSpaceBytes,
           rssBytes: mem.rss,
           activeResources,
           walBytes,
@@ -405,7 +407,7 @@ describe('7-Day (2016-Round) Pre-Merge Soak Gate', () => {
         };
         daySamples.push(sample);
 
-        // Hard per-day assertions
+        // Hard per-day assertions (keeps original <280MiB absolute RSS ceiling + flat slope check below)
         assert.ok(sample.bookMarkets <= 2, `day ${sample.day}: bookMarkets=${sample.bookMarkets} > 2`);
         assert.ok(sample.bookFrames <= 2000, `day ${sample.day}: bookFrames=${sample.bookFrames} > 2000`);
         assert.ok(sample.spotTicks <= 12_000, `day ${sample.day}: spotTicks=${sample.spotTicks} > 12000`);
@@ -416,20 +418,25 @@ describe('7-Day (2016-Round) Pre-Merge Soak Gate', () => {
         assert.ok(sample.walBytes < 32 * MIB, `day ${sample.day}: walBytes=${sample.walBytes} >= 32MiB`);
         assert.ok(
           sample.rssBytes < 280 * MIB,
-          `day ${sample.day}: rss=${(sample.rssBytes / MIB).toFixed(1)}MiB >= 280MiB`,
+          `day ${sample.day}: rss=${(sample.rssBytes / MIB).toFixed(1)}MiB >= 280MiB (heapTotal=${(sample.heapTotalBytes / MIB).toFixed(1)}MiB newSpace=${(sample.newSpaceBytes / MIB).toFixed(1)}MiB heapUsed=${(sample.heapUsedBytes / MIB).toFixed(1)}MiB)`,
         );
       }
 
       assert.equal(completedRounds, totalRoundsExpected);
       assert.equal(daySamples.length, 7);
 
-      // Day 2 -> Day 7 heapUsed delta < 5 MiB
+      // Day 2 -> Day 7: heapUsed delta < 5 MiB AND RSS slope < 20 MiB (proves flat steady-state memory)
       const day2 = daySamples[1]!;
       const day7 = daySamples[6]!;
       const heapDeltaBytes = day7.heapUsedBytes - day2.heapUsedBytes;
+      const rssDeltaBytes = day7.rssBytes - day2.rssBytes;
       assert.ok(
         heapDeltaBytes < 5 * MIB,
         `day2->day7 heapUsed grew by ${(heapDeltaBytes / MIB).toFixed(2)}MiB (limit <5MiB). Samples: ${JSON.stringify(daySamples.map((s) => ({ d: s.day, heapMiB: Number((s.heapUsedBytes / MIB).toFixed(2)), rssMiB: Number((s.rssBytes / MIB).toFixed(2)), res: s.activeResources, walKiB: Math.round(s.walBytes / 1024) })))}`,
+      );
+      assert.ok(
+        rssDeltaBytes < 20 * MIB,
+        `day2->day7 rss grew by ${(rssDeltaBytes / MIB).toFixed(2)}MiB (limit <20MiB). Samples: ${JSON.stringify(daySamples.map((s) => ({ d: s.day, rssMiB: Number((s.rssBytes / MIB).toFixed(2)), heapTotalMiB: Number((s.heapTotalBytes / MIB).toFixed(2)), newSpaceMiB: Number((s.newSpaceBytes / MIB).toFixed(2)) })))}`,
       );
 
       // activeResources must NOT grow monotonically across days 2..7
@@ -439,6 +446,23 @@ describe('7-Day (2016-Round) Pre-Merge Soak Gate', () => {
       assert.ok(
         day7.activeResources <= day2.activeResources + 2,
         `activeResources drifted upward: day2=${day2.activeResources} day7=${day7.activeResources}`,
+      );
+
+      // Verify read-only dashboard reader on the full 7-day DB (separate process in prod; stays <280MiB even in-process)
+      const dash = readDashboardSnapshot({
+        dbPath,
+        jsonlDir,
+        nowMs: prevEndsAtMs + 1000,
+        bootstrapReplicates: 100,
+      });
+      assert.equal(dash.dbReadable, true);
+      assert.ok(dash.calibration.roundCount >= 2000);
+      assert.ok(dash.health.syncSampleCount > 0);
+      gcFn();
+      const postDashRssBytes = process.memoryUsage().rss;
+      assert.ok(
+        postDashRssBytes < 280 * MIB,
+        `post-dashboard rss=${(postDashRssBytes / MIB).toFixed(1)}MiB >= 280MiB`,
       );
 
       // Verify UTC daily JSONL rotation across all 7 days
@@ -461,7 +485,7 @@ describe('7-Day (2016-Round) Pre-Merge Soak Gate', () => {
       assert.ok(elapsedMs < 120_000, `soak took ${elapsedMs}ms (limit <120000ms)`);
 
       console.log(
-        `[SOAK-SUMMARY] rounds=${completedRounds} elapsedMs=${elapsedMs} day2HeapMiB=${(day2.heapUsedBytes / MIB).toFixed(2)} day7HeapMiB=${(day7.heapUsedBytes / MIB).toFixed(2)} deltaMiB=${(heapDeltaBytes / MIB).toFixed(2)} maxRssMiB=${(Math.max(...daySamples.map((s) => s.rssBytes)) / MIB).toFixed(2)} maxWalKiB=${Math.round(Math.max(...daySamples.map((s) => s.walBytes)) / 1024)} activeResources=[${daySamples.map((s) => s.activeResources).join(',')}]`,
+        `[SOAK-SUMMARY] rounds=${completedRounds} elapsedMs=${elapsedMs} day2HeapMiB=${(day2.heapUsedBytes / MIB).toFixed(2)} day7HeapMiB=${(day7.heapUsedBytes / MIB).toFixed(2)} heapDeltaMiB=${(heapDeltaBytes / MIB).toFixed(2)} day2RssMiB=${(day2.rssBytes / MIB).toFixed(2)} day7RssMiB=${(day7.rssBytes / MIB).toFixed(2)} rssDeltaMiB=${(rssDeltaBytes / MIB).toFixed(2)} maxRssMiB=${(Math.max(...daySamples.map((s) => s.rssBytes)) / MIB).toFixed(2)} postDashRssMiB=${(postDashRssBytes / MIB).toFixed(2)} maxNewSpaceMiB=${(Math.max(...daySamples.map((s) => s.newSpaceBytes)) / MIB).toFixed(2)} maxWalKiB=${Math.round(Math.max(...daySamples.map((s) => s.walBytes)) / 1024)} activeResources=[${daySamples.map((s) => s.activeResources).join(',')}]`,
       );
     } finally {
       predictWs.close();

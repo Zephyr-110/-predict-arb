@@ -16,6 +16,6 @@
     "dashboard:build": "npm --prefix dashboard run build",
     "dashboard:dev": "npm --prefix dashboard run dev",
     "test": "node --test tests/*.test.ts",
-    "test:soak": "node --expose-gc --test tests/soak/longRun.soak.ts tests/hardening.test.ts"
+    "test:soak": "node --expose-gc --max-old-space-size=320 --max-semi-space-size=16 --test tests/soak/longRun.soak.ts tests/hardening.test.ts"
   }
 }
