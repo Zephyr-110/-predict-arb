@@ -55,6 +55,7 @@ export function App() {
         <SignalsPanel
           signalsByTrack={data.signalsByTrack}
           slippageShadow={data.slippageShadow}
+          fixedNotionalShadow={data.fixedNotionalShadow}
         />
         <CalibrationPanel calibration={data.calibration} />
       </main>

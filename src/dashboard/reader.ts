@@ -12,6 +12,11 @@ import {
   type RoundVolInput,
 } from '../analytics/driftAndLock.ts';
 import {
+  evaluateFixedNotionalShadow,
+  type FixedNotionalInputSignal,
+  type FixedNotionalShadowReport,
+} from '../analytics/fixedNotionalShadow.ts';
+import {
   SHADOW_NOTIONAL_SIZES_USD,
   summarizeSizingShadow,
   type SizingShadowInputTrade,
@@ -224,6 +229,7 @@ export interface DashboardPayload {
   topBar: DashboardTopBar;
   signalsByTrack: Record<string, DashboardTrackSignals>;
   slippageShadow: SlippageShadowReport;
+  fixedNotionalShadow: FixedNotionalShadowReport;
   calibration: DashboardCalibration;
   health: DashboardHealth;
 }
@@ -420,6 +426,10 @@ function buildEmptyPayload(
     },
     signalsByTrack,
     slippageShadow: evaluateSlippageShadow([], STRATEGY_SPEC_V2_1.execution.flatPayoutPrimaryDefault),
+    fixedNotionalShadow: evaluateFixedNotionalShadow(
+      [],
+      STRATEGY_SPEC_V2_1.execution.flatPayoutPrimaryDefault,
+    ),
     calibration: {
       gamma: null,
       gammaFrozen: null,
@@ -924,6 +934,7 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
     const primaryM15Gross: number[] = [];
     const primaryLockIntervals: CapitalLockInterval[] = [];
     const primarySlippageInputs: SlippageShadowInputSignal[] = [];
+    const primaryFixed1uInputs: FixedNotionalInputSignal[] = [];
 
     if (hasTable('trade_signals')) {
       const sigCols = getColumns('trade_signals');
@@ -997,20 +1008,33 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
 
           const parsedL2Asks = parseL2AsksJson(r.fill_l2_asks_json);
 
-          // Slippage shadow input (strictly PRIMARY_500MS only; missing L2 counted as excluded_no_l2)
+          // Slippage & Fixed-1U shadow inputs (strictly PRIMARY_500MS only; missing L2 counted as excludedNoL2)
           if (track === 'PRIMARY_500MS') {
+            const rowFeeRate = rMeta?.feeRate ?? STRATEGY_SPEC_V2_1.trigger.defaultFeeRate;
             primarySlippageInputs.push({
               signalId: String(r.signal_id),
               track: r.track,
               side: r.side,
               t0Ask: Number(r.t0_ask),
               pFinal: Number(r.p_final),
-              feeRate: rMeta?.feeRate ?? STRATEGY_SPEC_V2_1.trigger.defaultFeeRate,
+              feeRate: rowFeeRate,
               asksAtFill: parsedL2Asks,
               markout5sMid: r.markout_5s_mid === null ? null : Number(r.markout_5s_mid),
               markout15sMid: r.markout_15s_mid === null ? null : Number(r.markout_15s_mid),
               resolved: isResolved,
               outcome: r.outcome,
+            });
+            primaryFixed1uInputs.push({
+              signalId: String(r.signal_id),
+              track: r.track,
+              side: r.side,
+              t0Ask: Number(r.t0_ask),
+              feeRate: rowFeeRate,
+              asksAtFill: parsedL2Asks,
+              resolved: isResolved,
+              outcome: r.outcome,
+              primaryFillFraction: ff,
+              primaryPnl: pnl,
             });
           }
 
@@ -1206,6 +1230,10 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
 
     const capitalOccupancy = computeCapitalOccupancy(primaryLockIntervals, elapsedDays);
     const slippageShadow = evaluateSlippageShadow(primarySlippageInputs, flatPayoutPrimary);
+    const fixedNotionalShadow = evaluateFixedNotionalShadow(
+      primaryFixed1uInputs,
+      flatPayoutPrimary,
+    );
 
     // 5. Sync Telemetry
     const syncSamples: number[] = [];
@@ -1463,6 +1491,7 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
       topBar,
       signalsByTrack,
       slippageShadow,
+      fixedNotionalShadow,
       calibration: {
         gamma: gammaFit.trainRounds > 0 ? gammaFit.gammaHatUnconstrained : null,
         gammaFrozen: gammaFit.trainRounds > 0 ? gammaFit.gammaFrozen : null,

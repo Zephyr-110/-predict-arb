@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { useAnimatedNumber } from '../hooks/useAnimatedNumber.ts';
 import type {
   DashboardTrackSignals,
+  FixedNotionalShadowReport,
   RecentSignalItem,
   SlippageShadowReport,
   TrackKey,
@@ -13,6 +14,7 @@ import { SegmentedControl } from './SegmentedControl.tsx';
 interface SignalsPanelProps {
   signalsByTrack: Record<string, DashboardTrackSignals>;
   slippageShadow: SlippageShadowReport;
+  fixedNotionalShadow: FixedNotionalShadowReport;
 }
 
 const TRACK_LABELS: ReadonlyArray<{ value: TrackKey; label: string }> = [
@@ -42,7 +44,11 @@ function formatFillStatus(sig: RecentSignalItem): string {
   }
 }
 
-export function SignalsPanel({ signalsByTrack, slippageShadow }: SignalsPanelProps) {
+export function SignalsPanel({
+  signalsByTrack,
+  slippageShadow,
+  fixedNotionalShadow,
+}: SignalsPanelProps) {
   const [activeTrack, setActiveTrack] = useState<TrackKey>('PRIMARY_500MS');
   const [microTab, setMicroTab] = useState<'sizing' | 'adverse'>('sizing');
   const current = signalsByTrack[activeTrack] ?? signalsByTrack.PRIMARY_500MS;
@@ -408,6 +414,111 @@ export function SignalsPanel({ signalsByTrack, slippageShadow }: SignalsPanelPro
                 </span>
               ) : null}
             </div>
+          </div>
+        )}
+
+        {activeTrack === 'PRIMARY_500MS' && (
+          <div className="table-block fixed1u-block">
+            <div className="table-block-head">
+              <span className="chart-title">固定 1U 影子账（离线 L2 重放 · 零滑点）</span>
+              <span className="chart-sub mono">
+                合格 n={fixedNotionalShadow.eligibleCount} · 排无L2{' '}
+                {fixedNotionalShadow.excludedNoL2} · 未吃满 {fixedNotionalShadow.underfilledCount}
+              </span>
+            </div>
+
+            {fixedNotionalShadow.eligibleCount === 0 ? (
+              <div className="table-empty">
+                暂无已结算且带完整 L2 卖盘的主轨样本
+                {fixedNotionalShadow.excludedNoL2 > 0
+                  ? `（已排除无 L2 旧行 ${fixedNotionalShadow.excludedNoL2} 笔，不以成交价假装深度）`
+                  : ''}
+                ，完成带 L2 轮次结算后自动回算固定 1U 影子账。
+              </div>
+            ) : (
+              <>
+                <div className="tau-table-wrap">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>账本口径（同一样本）</th>
+                        <th className="num">成交笔数</th>
+                        <th className="num">未吃满</th>
+                        <th className="num" title="总盈亏 ÷ 全部合格样本（含未成交的 0）">
+                          每触发期望
+                        </th>
+                        <th className="num">总盈亏</th>
+                        <th className="num" title="每笔成交再扣 0.01U，未成交不扣">
+                          扣 Gas 版总盈亏
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr
+                        title={
+                          fixedNotionalShadow.avgSharesPerFill !== null
+                            ? `均买 ${fmtNum(fixedNotionalShadow.avgSharesPerFill, 2)} 份/笔 · 均花 ${fmtNum(fixedNotionalShadow.avgNotionalPerFill, 2)}U · 扣 Gas 每触发EV ${fmtSignedUsd(fixedNotionalShadow.evPerTriggerAfterGas, 4)}`
+                            : '限价=t0_ask，沿 L2 吃满 1U 票面花费（费用外计）'
+                        }
+                      >
+                        <td className="mono">固定 1U 影子</td>
+                        <td className="num mono">
+                          {fixedNotionalShadow.filledCount} / {fixedNotionalShadow.eligibleCount}
+                        </td>
+                        <td className="num mono">{fixedNotionalShadow.underfilledCount}</td>
+                        <td className="num mono">
+                          {fixedNotionalShadow.evPerTrigger !== null
+                            ? fmtSignedUsd(fixedNotionalShadow.evPerTrigger, 4)
+                            : '—'}
+                        </td>
+                        <td className="num mono">
+                          {fixedNotionalShadow.totalPnl !== null
+                            ? fmtSignedUsd(fixedNotionalShadow.totalPnl, 3)
+                            : '—'}
+                        </td>
+                        <td className="num mono">
+                          {fixedNotionalShadow.totalPnlAfterGas !== null
+                            ? fmtSignedUsd(fixedNotionalShadow.totalPnlAfterGas, 3)
+                            : '—'}
+                        </td>
+                      </tr>
+                      <tr title="同一样本主轨固定 1 份对照（请比每触发期望，而非总账大小）">
+                        <td className="mono dim">主轨对照 (固定 1 份)</td>
+                        <td className="num mono dim">
+                          {fixedNotionalShadow.primaryBaseline.filledCount} /{' '}
+                          {fixedNotionalShadow.eligibleCount}
+                        </td>
+                        <td className="num mono dim">—</td>
+                        <td className="num mono dim">
+                          {fixedNotionalShadow.primaryBaseline.evPerTrigger !== null
+                            ? fmtSignedUsd(fixedNotionalShadow.primaryBaseline.evPerTrigger, 4)
+                            : '—'}
+                        </td>
+                        <td className="num mono dim">
+                          {fixedNotionalShadow.primaryBaseline.totalPnl !== null
+                            ? fmtSignedUsd(fixedNotionalShadow.primaryBaseline.totalPnl, 3)
+                            : '—'}
+                        </td>
+                        <td className="num mono dim">—</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+
+                <div className="slippage-note">
+                  <span>
+                    这本账回答「<strong>真钱每笔花 1U 时能赚多少</strong>」（1U
+                    为票面花费、费用外计，平局赔 {fixedNotionalShadow.flatPayoutPrimary}U，扣 Gas
+                    版每笔成交扣 {fixedNotionalShadow.gasPerFilledUsd}U、未成交不扣）；与主轨并排对照时，
+                    <strong>比的是每触发期望，不是总账大小</strong>。样本小的时候数字只看方向
+                    {fixedNotionalShadow.eligibleCount < 30
+                      ? `（当前 n=${fixedNotionalShadow.eligibleCount}）`
+                      : ''}
+                    。
+                  </span>
+                </div>
+              </>
+            )}
           </div>
         )}
 

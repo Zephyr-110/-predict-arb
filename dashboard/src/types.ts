@@ -286,6 +286,33 @@ export interface SlippageShadowReport {
   groups: SlippageShadowGroupSummary[];
 }
 
+export interface FixedNotionalPrimaryComparison {
+  filledCount: number;
+  totalPnl: number | null;
+  evPerTrigger: number | null;
+}
+
+export interface FixedNotionalShadowReport {
+  targetNotionalUsd: number;
+  gasPerFilledUsd: number;
+  flatPayoutPrimary: number;
+  settledPrimaryTriggers: number;
+  eligibleCount: number;
+  excludedNoL2: number;
+  filledCount: number;
+  underfilledCount: number;
+  totalSharesBought: number;
+  totalNotionalSpent: number;
+  totalFeesPaid: number;
+  avgSharesPerFill: number | null;
+  avgNotionalPerFill: number | null;
+  totalPnl: number | null;
+  evPerTrigger: number | null;
+  totalPnlAfterGas: number | null;
+  evPerTriggerAfterGas: number | null;
+  primaryBaseline: FixedNotionalPrimaryComparison;
+}
+
 export interface DashboardPayload {
   serverTimeMs: number;
   hasData: boolean;
@@ -294,6 +321,7 @@ export interface DashboardPayload {
   topBar: DashboardTopBar;
   signalsByTrack: Record<string, DashboardTrackSignals>;
   slippageShadow: SlippageShadowReport;
+  fixedNotionalShadow: FixedNotionalShadowReport;
   calibration: DashboardCalibration;
   health: DashboardHealth;
 }
