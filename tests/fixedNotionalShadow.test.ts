@@ -10,6 +10,7 @@ import {
   replayFixedNotionalTrade,
   type FixedNotionalInputSignal,
 } from '../src/analytics/fixedNotionalShadow.ts';
+import { EPOCH_START_MS } from '../src/config/epoch.ts';
 import { readDashboardSnapshot } from '../src/dashboard/reader.ts';
 import { runSyntheticSimulation } from '../src/engine/syntheticSim.ts';
 import { computeTradePnl, simulateIocFill } from '../src/math/orderbook.ts';
@@ -322,18 +323,18 @@ describe('Offline Fixed-1U Shadow Ledger Regression Suite', () => {
           expectedPrimarySum += r.pnl_primary ?? 0;
         }
 
-        // Inject 1 legacy NULL-L2 settled row + 1 dirty [[1.0, 10]] settled row
+        // Inject 1 NULL-L2 settled row + 1 dirty [[1.0, 10]] settled row inside the clean epoch
         store.upsertRound({
           roundId: 'r_legacy_nol2',
           marketId: 'm_legacy',
           symbol: 'BTCUSDT',
-          startsAtMs: 1000,
-          endsAtMs: 301_000,
+          startsAtMs: EPOCH_START_MS + 1000,
+          endsAtMs: EPOCH_START_MS + 301_000,
           s0: 100_000,
           feeRateBps: 200,
           delayMs: 150,
           priceFeedProvider: 'CHAINLINK',
-          utcDay: '2026-12-10',
+          utcDay: '2026-12-14',
         });
         for (const [sid, l2Json] of [
           ['legacy_null_l2', null],
@@ -343,7 +344,7 @@ describe('Offline Fixed-1U Shadow Ledger Regression Suite', () => {
             signalId: sid,
             roundId: 'r_legacy_nol2',
             marketId: 'm_legacy',
-            utcDay: '2026-12-10',
+            utcDay: '2026-12-14',
             track: 'PRIMARY_500MS',
             isPrimary: true,
             excluded: false,
@@ -355,7 +356,7 @@ describe('Offline Fixed-1U Shadow Ledger Regression Suite', () => {
             edgeThreshold: 0.02,
             latencyMs: 500,
             bumpDelayMs: 150,
-            t0Ms: 150_000,
+            t0Ms: EPOCH_START_MS + 150_000,
             remainingSec: 150,
             side: 'UP',
             qShares: 1,
@@ -374,7 +375,7 @@ describe('Offline Fixed-1U Shadow Ledger Regression Suite', () => {
           });
           store.updateTradeFill({
             signalId: sid,
-            fillAtMs: 150_500,
+            fillAtMs: EPOCH_START_MS + 150_500,
             fillFraction: 1,
             filledShares: 1,
             vwapFill: 0.5,
@@ -383,7 +384,7 @@ describe('Offline Fixed-1U Shadow Ledger Regression Suite', () => {
             fillL2AsksJson: l2Json,
           });
         }
-        store.resolveRound('r_legacy_nol2', 100_100, 'UP', 302_000);
+        store.resolveRound('r_legacy_nol2', 100_100, 'UP', EPOCH_START_MS + 302_000);
 
         const snap = readDashboardSnapshot({ dbPath, jsonlDir: join(dir, 'none') });
         const f1 = snap.fixedNotionalShadow;

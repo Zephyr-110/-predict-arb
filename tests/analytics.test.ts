@@ -141,7 +141,7 @@ describe('Walk-Forward Calibration, Cluster Bootstrap & Decision Gates', () => {
     try {
       // Seed 15 days with 1 round/day and syncLag = 2500ms, zero trades
       for (let d = 0; d < 15; d++) {
-        const startsAtMs = Date.UTC(2026, 11, 1 + d, 0, 0, 0);
+        const startsAtMs = Date.UTC(2026, 11, 15 + d, 0, 0, 0);
         const utcDay = new Date(startsAtMs).toISOString().slice(0, 10);
         store.upsertRound({
           roundId: `r_${d}`,

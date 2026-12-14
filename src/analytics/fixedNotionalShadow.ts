@@ -1,3 +1,8 @@
+import {
+  EPOCH_START_MS,
+  matchesTimestampRange,
+  type TimestampRangeFilter,
+} from '../config/epoch.ts';
 import { STRATEGY_SPEC_V2_1 } from '../config/specV21.ts';
 import {
   computeSettlementPayout,
@@ -19,6 +24,8 @@ export interface FixedNotionalInputSignal {
   side: Side;
   t0Ask: number;
   feeRate: number;
+  /** Optional trigger timestamp in ms (`t0_ms`), used when epoch segmentation filtering is requested. */
+  t0Ms?: number;
   /** Parsed L2 asks at fill time (`null` => missing/invalid L2, excluded and counted in `excludedNoL2`). */
   asksAtFill: readonly OrderLevel[] | null;
   resolved: boolean;
@@ -216,22 +223,38 @@ export function replayFixedNotionalTrade(params: {
   };
 }
 
+export interface FixedNotionalEvaluateOptions extends TimestampRangeFilter {
+  targetNotionalUsd?: number;
+  gasPerFilledUsd?: number;
+}
+
+export interface SegmentedFixedNotionalShadowReport {
+  epochStartMs: number;
+  clean: FixedNotionalShadowReport;
+  reference: FixedNotionalShadowReport;
+}
+
 /**
  * Offline read-only fixed-1U shadow ledger (strictly settled PRIMARY_500MS rows with valid L2).
  *
  * Also computes the exact same-sample primary track (fixed 1 share) comparison side-by-side.
+ * Supports optional `[minTsMs, maxTsMsExclusive)` epoch filtering on `t0Ms`.
  */
 export function evaluateFixedNotionalShadow(
   signals: readonly FixedNotionalInputSignal[],
   flatPayoutPrimary: number = STRATEGY_SPEC_V2_1.execution.flatPayoutPrimaryDefault,
-  options?: { targetNotionalUsd?: number; gasPerFilledUsd?: number },
+  options?: FixedNotionalEvaluateOptions,
 ): FixedNotionalShadowReport {
   const targetNotionalUsd = options?.targetNotionalUsd ?? FIXED_NOTIONAL_TARGET_USD;
   const gasPerFilledUsd = options?.gasPerFilledUsd ?? FIXED_NOTIONAL_GAS_PER_FILL_USD;
 
-  // Strictly settled PRIMARY_500MS rows only
+  // Strictly settled PRIMARY_500MS rows only (plus optional epoch range filter)
   const settledPrimary = signals.filter(
-    (s) => s.track === 'PRIMARY_500MS' && s.resolved && s.outcome !== null,
+    (s) =>
+      s.track === 'PRIMARY_500MS' &&
+      s.resolved &&
+      s.outcome !== null &&
+      matchesTimestampRange(s.t0Ms, options),
   );
 
   let excludedNoL2 = 0;
@@ -327,5 +350,29 @@ export function evaluateFixedNotionalShadow(
       totalPnl: hasEligible ? primaryTotalPnlSum : null,
       evPerTrigger: hasEligible ? primaryTotalPnlSum / eligibleCount : null,
     },
+  };
+}
+
+/**
+ * Segment Fixed-1U shadow ledger strictly by epoch boundary:
+ * - `clean`: `t0Ms >= epochStartMs`
+ * - `reference`: `t0Ms < epochStartMs`
+ */
+export function evaluateSegmentedFixedNotionalShadow(
+  signals: readonly FixedNotionalInputSignal[],
+  flatPayoutPrimary: number = STRATEGY_SPEC_V2_1.execution.flatPayoutPrimaryDefault,
+  epochStartMs: number = EPOCH_START_MS,
+  options?: { targetNotionalUsd?: number; gasPerFilledUsd?: number },
+): SegmentedFixedNotionalShadowReport {
+  return {
+    epochStartMs,
+    clean: evaluateFixedNotionalShadow(signals, flatPayoutPrimary, {
+      ...options,
+      minTsMs: epochStartMs,
+    }),
+    reference: evaluateFixedNotionalShadow(signals, flatPayoutPrimary, {
+      ...options,
+      maxTsMsExclusive: epochStartMs,
+    }),
   };
 }

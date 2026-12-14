@@ -2,6 +2,7 @@ import { mkdirSync, statSync } from 'node:fs';
 import { appendFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
+import type { TimestampRangeFilter } from '../config/epoch.ts';
 import { computeSpecHash, STRATEGY_SPEC_V2_1 } from '../config/specV21.ts';
 import { RateLimitedLogger, type LogSink } from '../engine/paperGuards.ts';
 import {
@@ -380,6 +381,7 @@ export class StrategyStore {
   private stmtMarkRoundExpired!: StatementSync;
   private stmtIsRoundSettled!: StatementSync;
   private stmtObservedDays!: StatementSync;
+  private stmtObservedDaysSince!: StatementSync;
 
   constructor(dbPath: string, options?: StrategyStoreOptions) {
     this.dbPath = dbPath;
@@ -900,6 +902,10 @@ export class StrategyStore {
 
     this.stmtObservedDays = this.db.prepare(`
       SELECT DISTINCT utc_day FROM rounds ORDER BY utc_day ASC
+    `);
+
+    this.stmtObservedDaysSince = this.db.prepare(`
+      SELECT DISTINCT utc_day FROM rounds WHERE starts_at_ms >= ? ORDER BY utc_day ASC
     `);
   }
 
@@ -1500,20 +1506,30 @@ export class StrategyStore {
     };
   }
 
-  public getResolvedCalibrationRows(beforeUtcDay?: string): ResolvedCalibrationRow[] {
-    const sql = beforeUtcDay
-      ? `SELECT round_id, utc_day, target_tau_sec, flat_tier, p_cont_up, m_u_star, q_up, p_final_up, p_flat_hat, outcome, y_up, y_up_flat05
+  public getResolvedCalibrationRows(
+    beforeUtcDay?: string,
+    filter?: TimestampRangeFilter,
+  ): ResolvedCalibrationRow[] {
+    const clauses = ['outcome IS NOT NULL', 'cold_start = 0'];
+    const params: Array<string | number> = [];
+    if (beforeUtcDay) {
+      clauses.push('utc_day < ?');
+      params.push(beforeUtcDay);
+    }
+    if (filter?.minTsMs !== undefined) {
+      clauses.push('captured_at_ms >= ?');
+      params.push(filter.minTsMs);
+    }
+    if (filter?.maxTsMsExclusive !== undefined) {
+      clauses.push('captured_at_ms < ?');
+      params.push(filter.maxTsMsExclusive);
+    }
+    const sql = `SELECT round_id, utc_day, target_tau_sec, flat_tier, p_cont_up, m_u_star, q_up, p_final_up, p_flat_hat, outcome, y_up, y_up_flat05
          FROM calibration_snapshots
-         WHERE outcome IS NOT NULL AND cold_start = 0 AND utc_day < ?
-         ORDER BY captured_at_ms ASC`
-      : `SELECT round_id, utc_day, target_tau_sec, flat_tier, p_cont_up, m_u_star, q_up, p_final_up, p_flat_hat, outcome, y_up, y_up_flat05
-         FROM calibration_snapshots
-         WHERE outcome IS NOT NULL AND cold_start = 0
+         WHERE ${clauses.join(' AND ')}
          ORDER BY captured_at_ms ASC`;
 
-    const rows = (beforeUtcDay
-      ? this.db.prepare(sql).all(beforeUtcDay)
-      : this.db.prepare(sql).all()) as Array<Record<string, unknown>>;
+    const rows = this.db.prepare(sql).all(...params) as Array<Record<string, unknown>>;
 
     return rows.map((r) => ({
       roundId: String(r.round_id),
@@ -1531,9 +1547,13 @@ export class StrategyStore {
     }));
   }
 
-  public getResolvedTrades(track?: SignalTrack, beforeUtcDay?: string): ResolvedTradeRow[] {
+  public getResolvedTrades(
+    track?: SignalTrack,
+    beforeUtcDay?: string,
+    filter?: TimestampRangeFilter,
+  ): ResolvedTradeRow[] {
     const clauses = ['resolved = 1'];
-    const params: string[] = [];
+    const params: Array<string | number> = [];
     if (track) {
       clauses.push('track = ?');
       params.push(track);
@@ -1541,6 +1561,14 @@ export class StrategyStore {
     if (beforeUtcDay) {
       clauses.push('utc_day < ?');
       params.push(beforeUtcDay);
+    }
+    if (filter?.minTsMs !== undefined) {
+      clauses.push('t0_ms >= ?');
+      params.push(filter.minTsMs);
+    }
+    if (filter?.maxTsMsExclusive !== undefined) {
+      clauses.push('t0_ms < ?');
+      params.push(filter.maxTsMsExclusive);
     }
     const sql = `
       SELECT signal_id, round_id, utc_day, track, is_primary, excluded, exclusion_reasons_json,
@@ -1586,36 +1614,84 @@ export class StrategyStore {
     }));
   }
 
-  public getSyncLagSamples(beforeUtcDay?: string): number[] {
+  public getSyncLagSamples(beforeUtcDay?: string, filter?: TimestampRangeFilter): number[] {
     this.flushSyncTelemetry();
     const out: number[] = [];
 
     // 1. Minute-aggregated table (primary fast path)
-    const sql1m = beforeUtcDay
-      ? `SELECT samples_ms_json FROM sync_telemetry_1m WHERE utc_day < ?`
-      : `SELECT samples_ms_json FROM sync_telemetry_1m`;
-    const rows1m = (beforeUtcDay
-      ? this.db.prepare(sql1m).all(beforeUtcDay)
-      : this.db.prepare(sql1m).all()) as Array<{ samples_ms_json: string }>;
+    const clauses1m: string[] = [];
+    const params1m: Array<string | number> = [];
+    if (beforeUtcDay) {
+      clauses1m.push('utc_day < ?');
+      params1m.push(beforeUtcDay);
+    }
+    if (filter?.minTsMs !== undefined) {
+      clauses1m.push('minute_ts_ms >= ?');
+      params1m.push(filter.minTsMs);
+    }
+    if (filter?.maxTsMsExclusive !== undefined) {
+      clauses1m.push('minute_ts_ms < ?');
+      params1m.push(filter.maxTsMsExclusive);
+    }
+    const sql1m =
+      clauses1m.length > 0
+        ? `SELECT samples_ms_json FROM sync_telemetry_1m WHERE ${clauses1m.join(' AND ')}`
+        : `SELECT samples_ms_json FROM sync_telemetry_1m`;
+    const rows1m = this.db.prepare(sql1m).all(...params1m) as Array<{ samples_ms_json: string }>;
     for (const r of rows1m) {
       const parsed = JSON.parse(r.samples_ms_json) as number[];
       for (let i = 0; i < parsed.length; i++) out.push(parsed[i]!);
     }
 
     // 2. Legacy per-second rows if opening an older v2.1 DB
-    const sqlLegacy = beforeUtcDay
-      ? `SELECT sync_lag_ms FROM sync_telemetry WHERE utc_day < ?`
-      : `SELECT sync_lag_ms FROM sync_telemetry`;
-    const legacyRows = (beforeUtcDay
-      ? this.db.prepare(sqlLegacy).all(beforeUtcDay)
-      : this.db.prepare(sqlLegacy).all()) as Array<{ sync_lag_ms: number }>;
+    const clausesLegacy: string[] = [];
+    const paramsLegacy: Array<string | number> = [];
+    if (beforeUtcDay) {
+      clausesLegacy.push('utc_day < ?');
+      paramsLegacy.push(beforeUtcDay);
+    }
+    if (filter?.minTsMs !== undefined) {
+      clausesLegacy.push('ts_ms >= ?');
+      paramsLegacy.push(filter.minTsMs);
+    }
+    if (filter?.maxTsMsExclusive !== undefined) {
+      clausesLegacy.push('ts_ms < ?');
+      paramsLegacy.push(filter.maxTsMsExclusive);
+    }
+    const sqlLegacy =
+      clausesLegacy.length > 0
+        ? `SELECT sync_lag_ms FROM sync_telemetry WHERE ${clausesLegacy.join(' AND ')}`
+        : `SELECT sync_lag_ms FROM sync_telemetry`;
+    const legacyRows = this.db.prepare(sqlLegacy).all(...paramsLegacy) as Array<{
+      sync_lag_ms: number;
+    }>;
     for (const r of legacyRows) out.push(Number(r.sync_lag_ms));
 
     return out;
   }
 
-  public getObservedUtcDays(): string[] {
-    const rows = this.stmtObservedDays.all() as Array<{ utc_day: string }>;
+  public getObservedUtcDays(filter?: TimestampRangeFilter): string[] {
+    if (!filter || (filter.minTsMs === undefined && filter.maxTsMsExclusive === undefined)) {
+      const rows = this.stmtObservedDays.all() as Array<{ utc_day: string }>;
+      return rows.map((r) => String(r.utc_day));
+    }
+    if (filter.minTsMs !== undefined && filter.maxTsMsExclusive === undefined) {
+      const rows = this.stmtObservedDaysSince.all(filter.minTsMs) as Array<{ utc_day: string }>;
+      return rows.map((r) => String(r.utc_day));
+    }
+    const clauses: string[] = [];
+    const params: number[] = [];
+    if (filter.minTsMs !== undefined) {
+      clauses.push('starts_at_ms >= ?');
+      params.push(filter.minTsMs);
+    }
+    if (filter.maxTsMsExclusive !== undefined) {
+      clauses.push('starts_at_ms < ?');
+      params.push(filter.maxTsMsExclusive);
+    }
+    const rows = this.db
+      .prepare(`SELECT DISTINCT utc_day FROM rounds WHERE ${clauses.join(' AND ')} ORDER BY utc_day ASC`)
+      .all(...params) as Array<{ utc_day: string }>;
     return rows.map((r) => String(r.utc_day));
   }
 

@@ -1,3 +1,8 @@
+import {
+  EPOCH_START_MS,
+  matchesTimestampRange,
+  type TimestampRangeFilter,
+} from '../config/epoch.ts';
 import { STRATEGY_SPEC_V2_1 } from '../config/specV21.ts';
 import {
   computeSettlementPayout,
@@ -39,6 +44,8 @@ export interface SlippageShadowInputSignal {
   t0Ask: number;
   pFinal: number;
   feeRate: number;
+  /** Optional trigger timestamp in ms (`t0_ms`), used when epoch segmentation filtering is requested. */
+  t0Ms?: number;
   /** Parsed top-N L2 ask book at t0 + 500ms. `null` => missing L2 (must be excluded!). */
   asksAtFill: readonly OrderLevel[] | null;
   markout5sMid: number | null;
@@ -259,11 +266,20 @@ export function replaySlippageIocQ1(
  * - Incremental subset strictly isolates triggers where baseline A had unfilled or partial fill
  *   and relaxed group filled strictly more (`fillFractionX - fillFractionA > 1e-9`).
  */
+export interface SegmentedSlippageShadowReport {
+  epochStartMs: number;
+  clean: SlippageShadowReport;
+  reference: SlippageShadowReport;
+}
+
 export function evaluateSlippageShadow(
   signals: readonly SlippageShadowInputSignal[],
   flatPayoutPrimary: number = STRATEGY_SPEC_V2_1.execution.flatPayoutPrimaryDefault,
+  filter?: TimestampRangeFilter,
 ): SlippageShadowReport {
-  const primaryOnly = signals.filter((s) => s.track === 'PRIMARY_500MS');
+  const primaryOnly = signals.filter(
+    (s) => s.track === 'PRIMARY_500MS' && matchesTimestampRange(s.t0Ms, filter),
+  );
   let excludedNoL2 = 0;
   const eligible: Array<SlippageShadowInputSignal & { asksAtFill: readonly OrderLevel[] }> = [];
 
@@ -459,5 +475,24 @@ export function evaluateSlippageShadow(
     excludedNoL2,
     flatPayoutPrimary,
     groups,
+  };
+}
+
+/**
+ * Segment L2 slippage shadow strictly by epoch boundary:
+ * - `clean`: `t0Ms >= epochStartMs`
+ * - `reference`: `t0Ms < epochStartMs`
+ */
+export function evaluateSegmentedSlippageShadow(
+  signals: readonly SlippageShadowInputSignal[],
+  flatPayoutPrimary: number = STRATEGY_SPEC_V2_1.execution.flatPayoutPrimaryDefault,
+  epochStartMs: number = EPOCH_START_MS,
+): SegmentedSlippageShadowReport {
+  return {
+    epochStartMs,
+    clean: evaluateSlippageShadow(signals, flatPayoutPrimary, { minTsMs: epochStartMs }),
+    reference: evaluateSlippageShadow(signals, flatPayoutPrimary, {
+      maxTsMsExclusive: epochStartMs,
+    }),
   };
 }

@@ -19,6 +19,8 @@ export interface SyntheticSimOptions {
   syncLagMs?: number;
   /** Simulated Predict speedBump delayMs (default 150ms matching live mainnet) */
   speedBumpDelayMs?: number;
+  /** Optional simulation start timestamp in ms (defaults to 2026-12-15T00:00:00Z, cleanly post-epoch). */
+  startEpochMs?: number;
 }
 
 /**
@@ -41,7 +43,7 @@ export function runSyntheticSimulation(
   const syncLagMs = options.syncLagMs ?? 120;
   const speedBumpDelayMs = options.speedBumpDelayMs ?? 150;
 
-  const startEpochMs = Date.UTC(2026, 11, 14, 0, 0, 0);
+  const startEpochMs = options.startEpochMs ?? Date.UTC(2026, 11, 15, 0, 0, 0);
   store.recordRun(`sim_${Date.now()}`, 'BTCUSDT', 'SIM', startEpochMs);
 
   const engine = new PaperTradingEngine(store, {

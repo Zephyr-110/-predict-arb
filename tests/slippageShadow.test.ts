@@ -13,6 +13,7 @@ import {
   SLIPPAGE_SHADOW_ABS_PRICE_CAP,
   type SlippageShadowInputSignal,
 } from '../src/analytics/slippageShadow.ts';
+import { EPOCH_START_MS } from '../src/config/epoch.ts';
 import { parseL2AsksJson, readDashboardSnapshot } from '../src/dashboard/reader.ts';
 import { PaperTradingEngine, type ActiveRoundContext } from '../src/engine/paperRunner.ts';
 import {
@@ -325,7 +326,7 @@ describe('Offline Slippage Shadow & Fill Spot Price Regression Suite', () => {
     const store = new StrategyStore(dbPath);
     try {
       const engine = new PaperTradingEngine(store);
-      const tStart = Date.UTC(2026, 11, 14, 0, 0, 0);
+      const tStart = Date.UTC(2026, 11, 14, 9, 0, 0);
       // Warm up 60+ minutes of spot bars
       for (let s = -3660; s <= 150; s++) {
         const px = s === 150 ? 100_018 : 100_000 + (s % 2 === 0 ? 5 : -5);
@@ -524,10 +525,10 @@ describe('Offline Slippage Shadow & Fill Spot Price Regression Suite', () => {
           outcome TEXT, pnl_flat0 REAL, pnl_flat05 REAL, pnl_primary REAL,
           resolved INTEGER NOT NULL DEFAULT 0
         );
-        INSERT INTO rounds VALUES ('r1','m1','BTCUSDT',1000,301000,100000,100100,'UP',200,150,'CHAINLINK',302000,'2026-12-14');
+        INSERT INTO rounds VALUES ('r1','m1','BTCUSDT',${EPOCH_START_MS + 1000},${EPOCH_START_MS + 301000},100000,100100,'UP',200,150,'CHAINLINK',${EPOCH_START_MS + 302000},'2026-12-14');
         INSERT INTO trade_signals VALUES (
-          'old_1','r1','m1','2026-12-14','PRIMARY_500MS',1,0,'[]',0,0,0,0,0.02,500,150000,150,'UP',1,
-          0.67,0.68,0.675,0.675,0.01,100,0.68,0.6864,0.73,0.0436,0.2,50,150500,0.0,0.0,NULL,NULL,NULL,
+          'old_1','r1','m1','2026-12-14','PRIMARY_500MS',1,0,'[]',0,0,0,0,0.02,500,${EPOCH_START_MS + 150000},150,'UP',1,
+          0.67,0.68,0.675,0.675,0.01,100,0.68,0.6864,0.73,0.0436,0.2,50,${EPOCH_START_MS + 150500},0.0,0.0,NULL,NULL,NULL,
           0.72,0.0,0.0,0.73,0.0,0.0,'UP',0.0,0.0,0.0,1
         );
       `);
@@ -654,8 +655,8 @@ describe('Offline Slippage Shadow & Fill Spot Price Regression Suite', () => {
         roundId: 'r_dirty',
         marketId: 'm_dirty',
         symbol: 'BTCUSDT',
-        startsAtMs: 1000,
-        endsAtMs: 301_000,
+        startsAtMs: EPOCH_START_MS + 1000,
+        endsAtMs: EPOCH_START_MS + 301_000,
         s0: 100_000,
         feeRateBps: 200,
         delayMs: 150,
@@ -678,7 +679,7 @@ describe('Offline Slippage Shadow & Fill Spot Price Regression Suite', () => {
         edgeThreshold: 0.02,
         latencyMs: 500,
         bumpDelayMs: 150,
-        t0Ms: 150_000,
+        t0Ms: EPOCH_START_MS + 150_000,
         remainingSec: 150,
         side: 'UP',
         qShares: 1,
@@ -697,7 +698,7 @@ describe('Offline Slippage Shadow & Fill Spot Price Regression Suite', () => {
       });
       store.updateTradeFill({
         signalId: 'sig_dirty_l2',
-        fillAtMs: 150_500,
+        fillAtMs: EPOCH_START_MS + 150_500,
         fillFraction: 0,
         filledShares: 0,
         vwapFill: null,
@@ -705,7 +706,7 @@ describe('Offline Slippage Shadow & Fill Spot Price Regression Suite', () => {
         costFillByLevel: null,
         fillL2AsksJson: '[[1.0, 10]]',
       });
-      store.resolveRound('r_dirty', 100_100, 'UP', 302_000);
+      store.resolveRound('r_dirty', 100_100, 'UP', EPOCH_START_MS + 302_000);
 
       const snap = readDashboardSnapshot({ dbPath, jsonlDir: join(dir, 'none') });
       assert.equal(snap.slippageShadow.totalPrimaryTriggers, 1);

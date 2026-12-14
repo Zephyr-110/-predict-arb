@@ -313,15 +313,65 @@ export interface FixedNotionalShadowReport {
   primaryBaseline: FixedNotionalPrimaryComparison;
 }
 
+export interface DashboardEpochMeta {
+  epochStartMs: number;
+  epochStartIso: string;
+  epochStartUtcIso: string;
+  deployCommit: string;
+  reason: string;
+  activeSegment: 'clean';
+  cleanRoundCount: number;
+  cleanSignalCount: number;
+  referenceRoundCount: number;
+  referenceSignalCount: number;
+  hasReferenceData: boolean;
+}
+
+export interface DashboardReferenceCalibration {
+  gamma: number | null;
+  gammaFrozen: number | null;
+  gammaSe: number | null;
+  gammaProbGt010: number | null;
+  alpha: number | null;
+  alphaSe: number | null;
+  modelLogLoss: number | null;
+  marketLogLoss: number | null;
+  deltaLogLoss: number | null;
+  deltaLogLossCiLow: number | null;
+  deltaLogLossCiHigh: number | null;
+  modelBrier: number | null;
+  marketBrier: number | null;
+  deltaBrier: number | null;
+  roundCount: number;
+  snapshotCount: number;
+  observedDays: number;
+}
+
+export interface DashboardReferenceSegment {
+  hasData: boolean;
+  label: string;
+  disclaimer: string;
+  roundCount: number;
+  observedDays: number;
+  firstTsMs: number | null;
+  lastTsMs: number | null;
+  signalsByTrack: Record<string, DashboardTrackSignals>;
+  slippageShadow: SlippageShadowReport;
+  fixedNotionalShadow: FixedNotionalShadowReport;
+  calibration: DashboardReferenceCalibration;
+}
+
 export interface DashboardPayload {
   serverTimeMs: number;
   hasData: boolean;
   dbReadable: boolean;
   dbError: string | null;
+  epoch: DashboardEpochMeta;
   topBar: DashboardTopBar;
   signalsByTrack: Record<string, DashboardTrackSignals>;
   slippageShadow: SlippageShadowReport;
   fixedNotionalShadow: FixedNotionalShadowReport;
   calibration: DashboardCalibration;
   health: DashboardHealth;
+  referenceSegment: DashboardReferenceSegment;
 }

@@ -1,5 +1,6 @@
 import { CalibrationPanel } from './components/CalibrationPanel.tsx';
 import { HealthBar } from './components/HealthBar.tsx';
+import { ReferenceSegmentPanel } from './components/ReferenceSegmentPanel.tsx';
 import { SignalsPanel } from './components/SignalsPanel.tsx';
 import { TopStatusBar } from './components/TopStatusBar.tsx';
 import { POLL_INTERVAL_MS, useDashboardPolling } from './hooks/useDashboardPolling.ts';
@@ -51,6 +52,23 @@ export function App() {
         </div>
       )}
 
+      <div className="epoch-banner surface" title={data.epoch.reason}>
+        <div className="epoch-banner-left">
+          <span className="dot is-ok" />
+          <span>
+            <strong>干净样本主口径</strong>：ts ≥{' '}
+            <span className="mono">{data.epoch.epochStartIso}</span>（hardening 部署{' '}
+            <span className="mono">{data.epoch.deployCommit}</span>）
+          </span>
+        </div>
+        <span className="epoch-banner-counts mono dim">
+          干净 {data.epoch.cleanRoundCount}轮 / {data.epoch.cleanSignalCount}信
+          {data.epoch.hasReferenceData
+            ? ` · 分界前参考已隔离 (${data.epoch.referenceRoundCount}轮 / ${data.epoch.referenceSignalCount}信)`
+            : ' · 分界前无旧数据'}
+        </span>
+      </div>
+
       <main className="mid-grid">
         <SignalsPanel
           signalsByTrack={data.signalsByTrack}
@@ -59,6 +77,11 @@ export function App() {
         />
         <CalibrationPanel calibration={data.calibration} />
       </main>
+
+      <ReferenceSegmentPanel
+        epoch={data.epoch}
+        referenceSegment={data.referenceSegment}
+      />
 
       <HealthBar health={data.health} lastUpdatedAt={lastUpdatedAt} />
     </div>

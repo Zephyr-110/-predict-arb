@@ -936,6 +936,114 @@ body {
   border-color: var(--warn-border);
 }
 
+/* Epoch Banner & Collapsible Reference Segment */
+.epoch-banner {
+  padding: 8px 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.epoch-banner strong {
+  color: var(--text-1);
+  font-weight: 600;
+}
+
+.epoch-banner-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.epoch-banner-counts {
+  font-size: 11.5px;
+}
+
+.ref-panel {
+  border-color: var(--warn-border);
+  overflow: hidden;
+}
+
+.ref-panel-toggle {
+  width: 100%;
+  background: transparent;
+  border: none;
+  color: inherit;
+  font-family: inherit;
+  text-align: left;
+  padding: 12px 16px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  transition: background-color 180ms var(--ease-smooth);
+}
+
+.ref-panel-toggle:hover {
+  background: rgba(234, 179, 8, 0.04);
+}
+
+.ref-panel-head-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.ref-panel-titles {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ref-panel-title {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-1);
+}
+
+.ref-panel-sub {
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+
+.ref-panel-caret {
+  font-size: 11.5px;
+  color: var(--text-2);
+  padding: 4px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  white-space: nowrap;
+}
+
+.ref-panel-body {
+  padding: 0 16px 16px;
+  border-top: 1px solid var(--border);
+  padding-top: 14px;
+}
+
+.ref-disclaimer {
+  border-color: var(--warn-border);
+  background: rgba(234, 179, 8, 0.06);
+}
+
+.ref-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  align-items: start;
+}
+
 /* Responsive: Tablet & Mobile Single-Column Stack */
 @media (max-width: 1200px) {
   .top-metrics-grid {
@@ -948,6 +1056,9 @@ body {
 
 @media (max-width: 1024px) {
   .mid-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ref-grid-2 {
     grid-template-columns: minmax(0, 1fr);
   }
   .panel,

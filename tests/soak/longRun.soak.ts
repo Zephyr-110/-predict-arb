@@ -73,7 +73,7 @@ describe('7-Day (2016-Round) Pre-Merge Soak Gate', () => {
     const jsonlDir = join(dir, 'jsonl');
 
     const store = new StrategyStore(dbPath, { jsonlDir });
-    const startEpochMs = Date.UTC(2026, 11, 14, 0, 0, 0);
+    const startEpochMs = Date.UTC(2026, 11, 15, 0, 0, 0);
     const rng = createRng(20261214);
 
     // Reusable WS clients (watchdog interval large so fake clock controls reconnects deterministically)

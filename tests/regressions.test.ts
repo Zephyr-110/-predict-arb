@@ -440,7 +440,7 @@ describe('P0 + P1 + P2 Pre-Launch Regression Suite', () => {
     try {
       assert.equal(store.flatPayoutPrimary, 0.5);
       const engine = new PaperTradingEngine(store);
-      const tStart = Date.UTC(2026, 11, 14, 0, 0, 0);
+      const tStart = Date.UTC(2026, 11, 14, 9, 0, 0);
       // Warm 61m spot so coldStart = false (sigma_eff floors at 0.0003 => +18 USD gives |deltaLogit| ~ 0.55 <= 0.65)
       let p = 100_000;
       for (let s = -3660; s <= 150; s++) {
@@ -876,7 +876,7 @@ describe('P0 + P1 + P2 Pre-Launch Regression Suite', () => {
     const store = new StrategyStore(':memory:');
     try {
       const engine = new PaperTradingEngine(store);
-      const tStart = Date.UTC(2026, 11, 14, 0, 0, 0);
+      const tStart = Date.UTC(2026, 11, 14, 9, 0, 0);
       let p = 100_000;
       for (let s = -3660; s <= 150; s++) {
         p = s === 150 ? 100_018 : 100_000 + (s % 2 === 0 ? 5 : -5);

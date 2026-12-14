@@ -1,3 +1,9 @@
+import {
+  EPOCH_DEPLOY_COMMIT,
+  EPOCH_REASON,
+  EPOCH_START_ISO,
+  EPOCH_START_MS,
+} from '../config/epoch.ts';
 import { computeSpecHash, STRATEGY_SPEC_V2_1 } from '../config/specV21.ts';
 import {
   evaluateMomentumFirewallActivation,
@@ -46,10 +52,21 @@ export interface ExclusionCounterfactual {
   meanMarkout15sGross: number | null;
 }
 
+export interface DecisionReferenceSummary {
+  observedDays: number;
+  calibrationRoundCount: number;
+  primaryTriggerCount: number;
+  filledPrimaryCount: number;
+}
+
 export interface DecisionReport {
   generatedAtIso: string;
   specVersion: string;
   specHash: string;
+  epochStartMs: number;
+  epochStartIso: string;
+  epochDeployCommit: string;
+  epochReason: string;
   flatPayoutPrimary: number;
   calibrationUsesFlat05: boolean;
   disclaimer: string;
@@ -75,6 +92,8 @@ export interface DecisionReport {
   canaryPromotionGates: GateCheckResult[];
   tracks: TrackSummary[];
   exclusionCounterfactuals: ExclusionCounterfactual[];
+  /** Separate pre-epoch (ts < epochStartMs) reference summary; NEVER mixed into gates or headline stats. */
+  referenceSegment: DecisionReferenceSummary;
 }
 
 function summarizeTrack(track: SignalTrack, rows: readonly ResolvedTradeRow[]): TrackSummary {
@@ -115,22 +134,28 @@ function summarizeTrack(track: SignalTrack, rows: readonly ResolvedTradeRow[]): 
 /**
  * Evaluate all Strategy v2.2-prelaunch Kill Switches (6 rules) & Canary Promotion Gates (6 rules).
  * P1-4: Automatically aligns calibration target with `store.flatPayoutPrimary === 0.5`.
+ * Epoch segmentation: Strictly evaluates on clean post-epoch samples (`ts >= epochStartMs`,
+ * default `EPOCH_START_MS`) and counts elapsed days from the epoch boundary only.
  */
 export function evaluateDecisionGates(
   store: StrategyStore,
-  options?: { bootstrapReplicates?: number; bootstrapSeed?: number },
+  options?: { bootstrapReplicates?: number; bootstrapSeed?: number; epochStartMs?: number },
 ): DecisionReport {
   const kCfg = STRATEGY_SPEC_V2_1.decisionGates.kill;
   const pCfg = STRATEGY_SPEC_V2_1.decisionGates.canaryPromotion;
   const replicates =
     options?.bootstrapReplicates ?? STRATEGY_SPEC_V2_1.decisionGates.bootstrapReplicates;
   const seed = options?.bootstrapSeed ?? STRATEGY_SPEC_V2_1.decisionGates.bootstrapSeed;
+  const epochStartMs = options?.epochStartMs ?? EPOCH_START_MS;
+  const cleanFilter = { minTsMs: epochStartMs };
+  const refFilter = { maxTsMsExclusive: epochStartMs };
   const useFlat05Target = store.flatPayoutPrimary === 0.5;
 
-  const observedDays = store.getObservedUtcDays();
+  // Clean segment only: day count starts from epoch
+  const observedDays = store.getObservedUtcDays(cleanFilter);
   const elapsedDays = observedDays.length;
 
-  const calRows = store.getResolvedCalibrationRows();
+  const calRows = store.getResolvedCalibrationRows(undefined, cleanFilter);
   const calibration = evaluateClusteredCalibration(calRows, {
     replicates,
     seed,
@@ -138,7 +163,7 @@ export function evaluateDecisionGates(
   });
   const gammaFit = fitBayesianMarketFusion(calRows);
 
-  const allTrades = store.getResolvedTrades();
+  const allTrades = store.getResolvedTrades(undefined, undefined, cleanFilter);
   const byTrack = new Map<SignalTrack, ResolvedTradeRow[]>();
   const trackOrder: SignalTrack[] = [
     'PRIMARY_500MS',
@@ -186,10 +211,19 @@ export function evaluateDecisionGates(
   const markout5sGrossBootstrap = bootstrapMean(m5Values, replicates, seed + 103);
   const markout15sGrossBootstrap = bootstrapMean(m15Values, replicates, seed + 104);
 
-  const syncSamples = store.getSyncLagSamples();
+  const syncSamples = store.getSyncLagSamples(undefined, cleanFilter);
   const syncP50Ms = syncSamples.length > 0 ? quantile(syncSamples, 0.5) : null;
   const syncP95Ms = syncSamples.length > 0 ? quantile(syncSamples, 0.95) : null;
   const syncP99Ms = syncSamples.length > 0 ? quantile(syncSamples, 0.99) : null;
+
+  // Separate pre-epoch reference counts (informational only; NEVER mixed into gates)
+  const refObservedDays = store.getObservedUtcDays(refFilter);
+  const refCalRows = store.getResolvedCalibrationRows(undefined, refFilter);
+  const refCalRounds = new Set(refCalRows.map((r) => r.roundId)).size;
+  const refPrimaryTrades = store.getResolvedTrades('PRIMARY_500MS', undefined, refFilter);
+  const refFilledPrimary = refPrimaryTrades.filter(
+    (r) => r.fillFraction !== null && r.fillFraction > 0 && r.pnlPrimary !== null,
+  ).length;
 
   const momentumFirewall = evaluateMomentumFirewallActivation(primaryRows);
 
@@ -358,6 +392,10 @@ export function evaluateDecisionGates(
     generatedAtIso: new Date().toISOString(),
     specVersion: STRATEGY_SPEC_V2_1.version,
     specHash: computeSpecHash(),
+    epochStartMs,
+    epochStartIso: epochStartMs === EPOCH_START_MS ? EPOCH_START_ISO : new Date(epochStartMs).toISOString(),
+    epochDeployCommit: EPOCH_DEPLOY_COMMIT,
+    epochReason: EPOCH_REASON,
     flatPayoutPrimary: store.flatPayoutPrimary,
     calibrationUsesFlat05: useFlat05Target,
     disclaimer: STRATEGY_SPEC_V2_1.disclaimer,
@@ -383,6 +421,12 @@ export function evaluateDecisionGates(
     canaryPromotionGates,
     tracks,
     exclusionCounterfactuals,
+    referenceSegment: {
+      observedDays: refObservedDays.length,
+      calibrationRoundCount: refCalRounds,
+      primaryTriggerCount: refPrimaryTrades.length,
+      filledPrimaryCount: refFilledPrimary,
+    },
   };
 }
 
@@ -404,6 +448,18 @@ export function formatDecisionReportMarkdown(report: DecisionReport): string {
   lines.push(
     `- **预注册 Spec Hash**: \`${report.specHash}\` | **平盘主轨**: \`Y_flat=${report.flatPayoutPrimary}\` (校准同轨=${report.calibrationUsesFlat05 ? '50-50' : 'Y=0'})`,
   );
+  lines.push(
+    `- **干净样本分界 (Epoch)**: \`${report.epochStartIso}\` (deploy \`${report.epochDeployCommit}\`) — 以下主口径、天数及 K1–K6 / 金丝雀晋级门仅计分界后干净样本`,
+  );
+  if (
+    report.referenceSegment.observedDays > 0 ||
+    report.referenceSegment.primaryTriggerCount > 0 ||
+    report.referenceSegment.calibrationRoundCount > 0
+  ) {
+    lines.push(
+      `- **分界前历史参考段（已从主口径与决策门排除）**: \`${report.referenceSegment.observedDays}\` 天 | 校准轮次 \`${report.referenceSegment.calibrationRoundCount}\` | 主轨触发 \`${report.referenceSegment.primaryTriggerCount}\` | 成交 \`${report.referenceSegment.filledPrimaryCount}\``,
+    );
+  }
   lines.push(`- **免责声明**: ${report.disclaimer}`);
   lines.push(`- **生成时间**: ${report.generatedAtIso}`);
   lines.push(

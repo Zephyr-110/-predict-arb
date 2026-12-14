@@ -1,3 +1,4 @@
+export * from './config/epoch.ts';
 export * from './config/specV21.ts';
 export * from './math/stats.ts';
 export * from './math/volatility.ts';

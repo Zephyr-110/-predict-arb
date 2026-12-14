@@ -12,6 +12,7 @@ import {
   evaluateSizingShadowTrade,
   summarizeSizingShadow,
 } from '../src/analytics/sizingShadow.ts';
+import { EPOCH_START_MS } from '../src/config/epoch.ts';
 import { readDashboardSnapshot } from '../src/dashboard/reader.ts';
 import { PaperTradingEngine } from '../src/engine/paperRunner.ts';
 import { runSyntheticSimulation } from '../src/engine/syntheticSim.ts';
@@ -97,18 +98,18 @@ describe('P0 + P1 Supplement Work Order Regression Suite', () => {
           outcome TEXT, pnl_flat0 REAL, pnl_flat05 REAL, pnl_primary REAL,
           resolved INTEGER NOT NULL DEFAULT 0
         );
-        INSERT INTO rounds VALUES ('r1','m1','BTCUSDT',1000,301000,100000,100100,'UP',200,150,'CHAINLINK',302000,'2026-12-14');
-        INSERT INTO rounds VALUES ('r2','m2','BTCUSDT',301000,601000,100100,100000,'DOWN',200,150,'CHAINLINK',602000,'2026-12-14');
+        INSERT INTO rounds VALUES ('r1','m1','BTCUSDT',${EPOCH_START_MS + 1000},${EPOCH_START_MS + 301000},100000,100100,'UP',200,150,'CHAINLINK',${EPOCH_START_MS + 302000},'2026-12-14');
+        INSERT INTO rounds VALUES ('r2','m2','BTCUSDT',${EPOCH_START_MS + 301000},${EPOCH_START_MS + 601000},100100,100000,'DOWN',200,150,'CHAINLINK',${EPOCH_START_MS + 602000},'2026-12-14');
         -- Filled trade with negative 5s markout (-0.01) and -0.02 at 15s
         INSERT INTO trade_signals VALUES (
-          's_fill','r2','m2','2026-12-14','PRIMARY_500MS',1,0,'[]',0,0,0,0,0.02,500,450000,150,'UP',1,
-          0.49,0.50,0.495,0.495,0.01,100,0.50,0.51,0.54,0.03,0.2,50,450500,1.0,1.0,0.50,0.51,0.51,
+          's_fill','r2','m2','2026-12-14','PRIMARY_500MS',1,0,'[]',0,0,0,0,0.02,500,${EPOCH_START_MS + 450000},150,'UP',1,
+          0.49,0.50,0.495,0.495,0.01,100,0.50,0.51,0.54,0.03,0.2,50,${EPOCH_START_MS + 450500},1.0,1.0,0.50,0.51,0.51,
           0.49,-0.01,-0.02,0.48,-0.02,-0.03,'DOWN',-0.51,-0.51,-0.51,1
         );
         -- Unfilled trade whose price ran UP to 0.54 (+0.04 at 5s) and 0.56 (+0.06 at 15s)
         INSERT INTO trade_signals VALUES (
-          's_unfill','r1','m1','2026-12-14','PRIMARY_500MS',1,0,'[]',0,0,0,0,0.02,500,150000,150,'UP',1,
-          0.49,0.50,0.495,0.495,0.01,100,0.50,0.51,0.54,0.03,0.2,50,150500,0.0,0.0,NULL,NULL,NULL,
+          's_unfill','r1','m1','2026-12-14','PRIMARY_500MS',1,0,'[]',0,0,0,0,0.02,500,${EPOCH_START_MS + 150000},150,'UP',1,
+          0.49,0.50,0.495,0.495,0.01,100,0.50,0.51,0.54,0.03,0.2,50,${EPOCH_START_MS + 150500},0.0,0.0,NULL,NULL,NULL,
           0.54,0.0,0.0,0.56,0.0,0.0,'UP',0.0,0.0,0.0,1
         );
       `);
@@ -158,7 +159,7 @@ describe('P0 + P1 Supplement Work Order Regression Suite', () => {
     const store = new StrategyStore(dbPath);
     try {
       const engine = new PaperTradingEngine(store);
-      const tStart = Date.UTC(2026, 11, 14, 0, 0, 0);
+      const tStart = Date.UTC(2026, 11, 14, 9, 0, 0);
       for (let s = -3660; s <= 150; s++) {
         const px = s === 150 ? 100_018 : 100_000 + (s % 2 === 0 ? 5 : -5);
         engine.onSpotTick(

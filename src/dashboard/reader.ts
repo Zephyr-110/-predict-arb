@@ -28,6 +28,14 @@ import {
   type SlippageShadowReport,
 } from '../analytics/slippageShadow.ts';
 import { fitBayesianMarketFusion } from '../analytics/walkForward.ts';
+import {
+  EPOCH_DEPLOY_COMMIT,
+  EPOCH_REASON,
+  EPOCH_START_ISO,
+  EPOCH_START_MS,
+  EPOCH_START_UTC_ISO,
+  REFERENCE_SEGMENT_LABEL,
+} from '../config/epoch.ts';
 import { computeSpecHash, STRATEGY_SPEC_V2_1 } from '../config/specV21.ts';
 import type { OrderLevel, RoundOutcome, Side } from '../math/orderbook.ts';
 import type { FlatTier } from '../math/probability.ts';
@@ -221,17 +229,68 @@ export interface DashboardHealth {
   specHash: string;
 }
 
+export interface DashboardEpochMeta {
+  epochStartMs: number;
+  epochStartIso: string;
+  epochStartUtcIso: string;
+  deployCommit: string;
+  reason: string;
+  activeSegment: 'clean';
+  cleanRoundCount: number;
+  cleanSignalCount: number;
+  referenceRoundCount: number;
+  referenceSignalCount: number;
+  hasReferenceData: boolean;
+}
+
+export interface DashboardReferenceCalibration {
+  gamma: number | null;
+  gammaFrozen: number | null;
+  gammaSe: number | null;
+  gammaProbGt010: number | null;
+  alpha: number | null;
+  alphaSe: number | null;
+  modelLogLoss: number | null;
+  marketLogLoss: number | null;
+  deltaLogLoss: number | null;
+  deltaLogLossCiLow: number | null;
+  deltaLogLossCiHigh: number | null;
+  modelBrier: number | null;
+  marketBrier: number | null;
+  deltaBrier: number | null;
+  roundCount: number;
+  snapshotCount: number;
+  observedDays: number;
+}
+
+export interface DashboardReferenceSegment {
+  hasData: boolean;
+  label: string;
+  disclaimer: string;
+  roundCount: number;
+  observedDays: number;
+  firstTsMs: number | null;
+  lastTsMs: number | null;
+  signalsByTrack: Record<string, DashboardTrackSignals>;
+  slippageShadow: SlippageShadowReport;
+  fixedNotionalShadow: FixedNotionalShadowReport;
+  calibration: DashboardReferenceCalibration;
+}
+
 export interface DashboardPayload {
   serverTimeMs: number;
   hasData: boolean;
   dbReadable: boolean;
   dbError: string | null;
+  epoch: DashboardEpochMeta;
   topBar: DashboardTopBar;
   signalsByTrack: Record<string, DashboardTrackSignals>;
   slippageShadow: SlippageShadowReport;
   fixedNotionalShadow: FixedNotionalShadowReport;
   calibration: DashboardCalibration;
   health: DashboardHealth;
+  /** Strictly segregated pre-epoch (ts < epochStartMs) reference data; NEVER mixed into headline stats or gates. */
+  referenceSegment: DashboardReferenceSegment;
 }
 
 export interface DashboardReaderOptions {
@@ -239,6 +298,8 @@ export interface DashboardReaderOptions {
   jsonlDir: string;
   nowMs?: number;
   bootstrapReplicates?: number;
+  /** Override clean sample epoch boundary in ms (defaults to shared EPOCH_START_MS). */
+  epochStartMs?: number;
 }
 
 function getFileSizeSafe(path: string): number {
@@ -373,12 +434,83 @@ function buildEmptyKillSwitches(): DashboardKillSwitch[] {
   ];
 }
 
+function buildEmptyReferenceSegment(
+  flatPayoutPrimary: number = STRATEGY_SPEC_V2_1.execution.flatPayoutPrimaryDefault,
+): DashboardReferenceSegment {
+  const tracks: SignalTrack[] = [
+    'PRIMARY_500MS',
+    'SHADOW_LAT_800MS',
+    'SHADOW_LAT_0MS',
+    'SHADOW_EXCLUDED',
+  ];
+  const signalsByTrack: Record<string, DashboardTrackSignals> = {};
+  for (const t of tracks) signalsByTrack[t] = emptyTrackSignals(t);
+  return {
+    hasData: false,
+    label: REFERENCE_SEGMENT_LABEL,
+    disclaimer: EPOCH_REASON,
+    roundCount: 0,
+    observedDays: 0,
+    firstTsMs: null,
+    lastTsMs: null,
+    signalsByTrack,
+    slippageShadow: evaluateSlippageShadow([], flatPayoutPrimary),
+    fixedNotionalShadow: evaluateFixedNotionalShadow([], flatPayoutPrimary),
+    calibration: {
+      gamma: null,
+      gammaFrozen: null,
+      gammaSe: null,
+      gammaProbGt010: null,
+      alpha: null,
+      alphaSe: null,
+      modelLogLoss: null,
+      marketLogLoss: null,
+      deltaLogLoss: null,
+      deltaLogLossCiLow: null,
+      deltaLogLossCiHigh: null,
+      modelBrier: null,
+      marketBrier: null,
+      deltaBrier: null,
+      roundCount: 0,
+      snapshotCount: 0,
+      observedDays: 0,
+    },
+  };
+}
+
+function buildEpochMeta(
+  epochStartMs: number,
+  counts?: {
+    cleanRoundCount: number;
+    cleanSignalCount: number;
+    referenceRoundCount: number;
+    referenceSignalCount: number;
+    hasReferenceData: boolean;
+  },
+): DashboardEpochMeta {
+  const isDefault = epochStartMs === EPOCH_START_MS;
+  return {
+    epochStartMs,
+    epochStartIso: isDefault ? EPOCH_START_ISO : new Date(epochStartMs).toISOString(),
+    epochStartUtcIso: isDefault ? EPOCH_START_UTC_ISO : new Date(epochStartMs).toISOString(),
+    deployCommit: EPOCH_DEPLOY_COMMIT,
+    reason: EPOCH_REASON,
+    activeSegment: 'clean',
+    cleanRoundCount: counts?.cleanRoundCount ?? 0,
+    cleanSignalCount: counts?.cleanSignalCount ?? 0,
+    referenceRoundCount: counts?.referenceRoundCount ?? 0,
+    referenceSignalCount: counts?.referenceSignalCount ?? 0,
+    hasReferenceData: counts?.hasReferenceData ?? false,
+  };
+}
+
 function buildEmptyPayload(
   serverTimeMs: number,
   dbReadable: boolean,
   dbError: string | null,
   dbSizeBytes: number,
   logSizeBytes: number,
+  epochStartMs: number = EPOCH_START_MS,
 ): DashboardPayload {
   const tracks: SignalTrack[] = [
     'PRIMARY_500MS',
@@ -394,6 +526,7 @@ function buildEmptyPayload(
     hasData: false,
     dbReadable,
     dbError,
+    epoch: buildEpochMeta(epochStartMs),
     topBar: {
       status: 'EMPTY',
       updatedAtMs: null,
@@ -499,6 +632,7 @@ function buildEmptyPayload(
       specVersion: STRATEGY_SPEC_V2_1.version,
       specHash: computeSpecHash(),
     },
+    referenceSegment: buildEmptyReferenceSegment(STRATEGY_SPEC_V2_1.execution.flatPayoutPrimaryDefault),
   };
 }
 
@@ -565,14 +699,375 @@ export function parseL2AsksJson(raw: string | null): OrderLevel[] | null {
   }
 }
 
+interface RoundMeta {
+  startsAtMs: number;
+  utcDay: string;
+  s0: number;
+  endPrice: number | null;
+  endsAtMs: number;
+  resolvedAtMs: number | null;
+  feeRate: number;
+}
+
+interface RawTradeRow {
+  signal_id: string;
+  round_id: string;
+  track: SignalTrack;
+  t0_ms: number;
+  side: Side;
+  p_final: number;
+  net_edge: number;
+  t0_ask: number;
+  t0_depth_usd: number;
+  fill_at_ms: number | null;
+  fill_fraction: number | null;
+  filled_shares: number | null;
+  vwap_fill: number | null;
+  cost_fill: number | null;
+  fill_skip_reason: string | null;
+  fill_l2_asks_json: string | null;
+  fill_spot_price: number | null;
+  bump_ask: number | null;
+  markout_bump: number | null;
+  post_bump_mid_drift: number | null;
+  post_bump_ask_shift: number | null;
+  post_bump_spread_change: number | null;
+  post_bump_depth_change_usd: number | null;
+  markout_5s_mid: number | null;
+  markout_5s_gross: number | null;
+  markout_5s_net: number | null;
+  markout_15s_mid: number | null;
+  markout_15s_gross: number | null;
+  unfilled_markout_5s: number | null;
+  unfilled_markout_15s: number | null;
+  outcome: RoundOutcome | null;
+  pnl_primary: number | null;
+  excluded: number;
+  exclusion_reasons_json: string;
+  resolved: number;
+}
+
+function aggregateTrackSignals(params: {
+  rows: readonly RawTradeRow[];
+  targetTracks: readonly SignalTrack[];
+  roundMetaMap: ReadonlyMap<string, RoundMeta>;
+  flatPayoutPrimary: number;
+  nowMs: number;
+}): {
+  signalsByTrack: Record<string, DashboardTrackSignals>;
+  primaryFilledPnls: number[];
+  primaryM5Gross: number[];
+  primaryM15Gross: number[];
+  primaryLockIntervals: CapitalLockInterval[];
+  primarySlippageInputs: SlippageShadowInputSignal[];
+  primaryFixed1uInputs: FixedNotionalInputSignal[];
+} {
+  const { rows, targetTracks, roundMetaMap, flatPayoutPrimary, nowMs } = params;
+  const signalsByTrack: Record<string, DashboardTrackSignals> = {};
+  const grouped = new Map<SignalTrack, RawTradeRow[]>();
+  for (const t of targetTracks) {
+    signalsByTrack[t] = emptyTrackSignals(t);
+    grouped.set(t, []);
+  }
+  for (const row of rows) {
+    grouped.get(row.track)?.push(row);
+  }
+
+  const primaryFilledPnls: number[] = [];
+  const primaryM5Gross: number[] = [];
+  const primaryM15Gross: number[] = [];
+  const primaryLockIntervals: CapitalLockInterval[] = [];
+  const primarySlippageInputs: SlippageShadowInputSignal[] = [];
+  const primaryFixed1uInputs: FixedNotionalInputSignal[] = [];
+
+  for (const track of targetTracks) {
+    const list = grouped.get(track) ?? [];
+    const res = emptyTrackSignals(track);
+    res.triggerCount = list.length;
+
+    let cumPnl = 0;
+    let unfilledDirCorrect = 0;
+    let unfilledDirTotal = 0;
+    const m5g: number[] = [];
+    const m5n: number[] = [];
+    const m15g: number[] = [];
+    const unfM5: number[] = [];
+    const unfM15: number[] = [];
+    const mBump: number[] = [];
+    const pbMid: number[] = [];
+    const pbAsk: number[] = [];
+    const pbSpread: number[] = [];
+    const pbDepth: number[] = [];
+    let quotePulledEligible = 0;
+    let quotePulledCount = 0;
+
+    const sizingInputs: SizingShadowInputTrade[] = [];
+
+    for (const r of list) {
+      const isResolved = Number(r.resolved) === 1;
+      const ff = r.fill_fraction === null ? null : Number(r.fill_fraction);
+      const pnl = r.pnl_primary === null ? null : Number(r.pnl_primary);
+      const rMeta = roundMetaMap.get(String(r.round_id));
+
+      // Item 6: 150ms -> 500ms cancel / spread drift metrics
+      if (r.post_bump_mid_drift !== null) pbMid.push(Number(r.post_bump_mid_drift));
+      if (r.post_bump_ask_shift !== null) pbAsk.push(Number(r.post_bump_ask_shift));
+      if (r.post_bump_spread_change !== null) pbSpread.push(Number(r.post_bump_spread_change));
+      if (r.post_bump_depth_change_usd !== null) {
+        pbDepth.push(Number(r.post_bump_depth_change_usd));
+      }
+      if (r.bump_ask !== null && Number(r.bump_ask) <= Number(r.t0_ask) + 1e-12 && ff !== null) {
+        quotePulledEligible++;
+        if (ff === 0) quotePulledCount++;
+      }
+
+      const parsedL2Asks = parseL2AsksJson(r.fill_l2_asks_json);
+
+      // Slippage & Fixed-1U shadow inputs (strictly PRIMARY_500MS only; missing L2 counted as excludedNoL2)
+      if (track === 'PRIMARY_500MS') {
+        const rowFeeRate = rMeta?.feeRate ?? STRATEGY_SPEC_V2_1.trigger.defaultFeeRate;
+        primarySlippageInputs.push({
+          signalId: String(r.signal_id),
+          track: r.track,
+          side: r.side,
+          t0Ask: Number(r.t0_ask),
+          pFinal: Number(r.p_final),
+          feeRate: rowFeeRate,
+          t0Ms: Number(r.t0_ms),
+          asksAtFill: parsedL2Asks,
+          markout5sMid: r.markout_5s_mid === null ? null : Number(r.markout_5s_mid),
+          markout15sMid: r.markout_15s_mid === null ? null : Number(r.markout_15s_mid),
+          resolved: isResolved,
+          outcome: r.outcome,
+        });
+        primaryFixed1uInputs.push({
+          signalId: String(r.signal_id),
+          track: r.track,
+          side: r.side,
+          t0Ask: Number(r.t0_ask),
+          feeRate: rowFeeRate,
+          t0Ms: Number(r.t0_ms),
+          asksAtFill: parsedL2Asks,
+          resolved: isResolved,
+          outcome: r.outcome,
+          primaryFillFraction: ff,
+          primaryPnl: pnl,
+        });
+      }
+
+      // Item 1: Sizing shadow input for resolved signals
+      if (isResolved && r.outcome !== null) {
+        sizingInputs.push({
+          signalId: String(r.signal_id),
+          side: r.side,
+          t0Ask: Number(r.t0_ask),
+          t0DepthUsd: Number(r.t0_depth_usd),
+          feeRate: rMeta?.feeRate ?? STRATEGY_SPEC_V2_1.trigger.defaultFeeRate,
+          fillFractionQ1: ff,
+          vwapFillQ1: r.vwap_fill === null ? null : Number(r.vwap_fill),
+          costFillQ1: r.cost_fill === null ? null : Number(r.cost_fill),
+          asksAtFill: parsedL2Asks,
+          outcome: r.outcome,
+        });
+      }
+
+      if (!isResolved && ff === null && r.fill_skip_reason === null) {
+        res.pendingCount++;
+      } else if (ff === null) {
+        res.missingBookCount++;
+      } else if (ff > 0) {
+        res.filledCount++;
+        if (r.markout_5s_gross !== null) m5g.push(Number(r.markout_5s_gross));
+        if (r.markout_5s_net !== null) m5n.push(Number(r.markout_5s_net));
+        if (r.markout_15s_gross !== null) m15g.push(Number(r.markout_15s_gross));
+
+        if (track === 'PRIMARY_500MS') {
+          // Item 5: Capital lock interval for primary filled trade
+          const fillMs = r.fill_at_ms !== null ? Number(r.fill_at_ms) : Number(r.t0_ms) + 500;
+          const releaseMs = rMeta?.resolvedAtMs ?? rMeta?.endsAtMs ?? nowMs;
+          const lockedCap =
+            (r.filled_shares !== null ? Number(r.filled_shares) : ff) *
+            (r.cost_fill !== null ? Number(r.cost_fill) : Number(r.t0_ask));
+          primaryLockIntervals.push({
+            fillAtMs: fillMs,
+            releaseAtMs: releaseMs,
+            capitalUsd: Math.max(0, lockedCap),
+            resolved:
+              isResolved && rMeta?.resolvedAtMs !== null && rMeta?.resolvedAtMs !== undefined,
+          });
+
+          if (isResolved) {
+            if (pnl !== null) primaryFilledPnls.push(pnl);
+            if (r.markout_5s_gross !== null) primaryM5Gross.push(Number(r.markout_5s_gross));
+            if (r.markout_15s_gross !== null) primaryM15Gross.push(Number(r.markout_15s_gross));
+          }
+        }
+
+        if (isResolved && pnl !== null && r.outcome !== null) {
+          cumPnl += pnl;
+          if (r.outcome === 'FLAT') res.flatCount++;
+          else if (r.outcome === r.side) res.winCount++;
+          else res.lossCount++;
+          res.equityCurve.push({
+            idx: res.equityCurve.length + 1,
+            tsMs: Number(r.t0_ms),
+            roundId: String(r.round_id),
+            pnl,
+            cumPnl,
+            side: r.side,
+            outcome: r.outcome,
+          });
+        }
+      } else {
+        res.unfilledCount++;
+        // Item 2: Read-only counterfactual markout on unfilled orders (works on pre-restart DBs!)
+        const u5 =
+          r.unfilled_markout_5s !== null
+            ? Number(r.unfilled_markout_5s)
+            : r.markout_5s_mid !== null
+              ? Number(r.markout_5s_mid) - Number(r.t0_ask)
+              : null;
+        const u15 =
+          r.unfilled_markout_15s !== null
+            ? Number(r.unfilled_markout_15s)
+            : r.markout_15s_mid !== null
+              ? Number(r.markout_15s_mid) - Number(r.t0_ask)
+              : null;
+        if (u5 !== null) unfM5.push(u5);
+        if (u15 !== null) unfM15.push(u15);
+
+        if (isResolved && (r.outcome === 'UP' || r.outcome === 'DOWN')) {
+          unfilledDirTotal++;
+          if (r.outcome === r.side) unfilledDirCorrect++;
+        }
+      }
+
+      if (r.markout_bump !== null) {
+        mBump.push(Number(r.markout_bump));
+      }
+    }
+
+    res.cumulativePnl = cumPnl;
+    const resolvedFilledTotal = res.winCount + res.lossCount + res.flatCount;
+    res.winRate = resolvedFilledTotal > 0 ? res.winCount / resolvedFilledTotal : null;
+    res.unfilledResolvedDirectionalCount = unfilledDirTotal;
+    res.unfilledDirectionAccuracy =
+      unfilledDirTotal > 0 ? unfilledDirCorrect / unfilledDirTotal : null;
+    res.avgMarkout5s = m5g.length > 0 ? mean(m5g) : null;
+    res.avgMarkout5sNet = m5n.length > 0 ? mean(m5n) : null;
+    res.avgMarkout15s = m15g.length > 0 ? mean(m15g) : null;
+    res.avgUnfilledMarkout5s = unfM5.length > 0 ? mean(unfM5) : null;
+    res.avgUnfilledMarkout15s = unfM15.length > 0 ? mean(unfM15) : null;
+    res.adverseSelectionGap5s =
+      res.avgMarkout5s !== null && res.avgUnfilledMarkout5s !== null
+        ? res.avgMarkout5s - res.avgUnfilledMarkout5s
+        : null;
+    res.adverseSelectionGap15s =
+      res.avgMarkout15s !== null && res.avgUnfilledMarkout15s !== null
+        ? res.avgMarkout15s - res.avgUnfilledMarkout15s
+        : null;
+    res.avgMarkoutBump = mBump.length > 0 ? mean(mBump) : null;
+
+    res.postBumpSegment = {
+      sampleCount: Math.max(pbMid.length, pbAsk.length, pbSpread.length),
+      meanMidDrift: pbMid.length > 0 ? mean(pbMid) : null,
+      meanAskShift: pbAsk.length > 0 ? mean(pbAsk) : null,
+      meanSpreadChange: pbSpread.length > 0 ? mean(pbSpread) : null,
+      meanDepthChangeUsd: pbDepth.length > 0 ? mean(pbDepth) : null,
+      quotePulledEligibleCount: quotePulledEligible,
+      quotePulledRate: quotePulledEligible > 0 ? quotePulledCount / quotePulledEligible : null,
+    };
+
+    res.sizingShadows = SHADOW_NOTIONAL_SIZES_USD.map((notionalUsd) =>
+      summarizeSizingShadow(sizingInputs, notionalUsd, flatPayoutPrimary),
+    );
+
+    const recent = list.slice(-50).reverse();
+    res.recentSignals = recent.map((r) => {
+      const ff = r.fill_fraction === null ? null : Number(r.fill_fraction);
+      const isResolved = Number(r.resolved) === 1;
+      let fillStatus: RecentSignalItem['fillStatus'];
+      if (ff === null && r.fill_skip_reason) fillStatus = 'MISSING_BOOK';
+      else if (ff === null && !isResolved) fillStatus = 'PENDING';
+      else if (ff === null) fillStatus = 'MISSING_BOOK';
+      else if (ff >= 0.999) fillStatus = 'FILLED';
+      else if (ff > 0) fillStatus = 'PARTIAL';
+      else fillStatus = 'UNFILLED';
+
+      let reasons: string[] = [];
+      try {
+        reasons = JSON.parse(String(r.exclusion_reasons_json ?? '[]')) as string[];
+      } catch {
+        reasons = [];
+      }
+
+      const unfilledM5 =
+        ff === 0
+          ? r.unfilled_markout_5s !== null
+            ? Number(r.unfilled_markout_5s)
+            : r.markout_5s_mid !== null
+              ? Number(r.markout_5s_mid) - Number(r.t0_ask)
+              : null
+          : null;
+      const unfilledM15 =
+        ff === 0
+          ? r.unfilled_markout_15s !== null
+            ? Number(r.unfilled_markout_15s)
+            : r.markout_15s_mid !== null
+              ? Number(r.markout_15s_mid) - Number(r.t0_ask)
+              : null
+          : null;
+
+      return {
+        signalId: String(r.signal_id),
+        t0Ms: Number(r.t0_ms),
+        roundId: String(r.round_id),
+        side: r.side,
+        netEdge: Number(r.net_edge),
+        t0Ask: Number(r.t0_ask),
+        fillFraction: ff,
+        fillSkipReason: r.fill_skip_reason === null ? null : String(r.fill_skip_reason),
+        fillStatus,
+        pnl: r.pnl_primary === null ? null : Number(r.pnl_primary),
+        markout5s: r.markout_5s_gross === null ? null : Number(r.markout_5s_gross),
+        unfilledMarkout5s: unfilledM5,
+        unfilledMarkout15s: unfilledM15,
+        markoutBump: r.markout_bump === null ? null : Number(r.markout_bump),
+        outcome: r.outcome,
+        excluded: Number(r.excluded) === 1,
+        exclusionReasons: reasons,
+      };
+    });
+
+    signalsByTrack[track] = res;
+  }
+
+  return {
+    signalsByTrack,
+    primaryFilledPnls,
+    primaryM5Gross,
+    primaryM15Gross,
+    primaryLockIntervals,
+    primarySlippageInputs,
+    primaryFixed1uInputs,
+  };
+}
+
 /**
  * STRICT READ-ONLY SQLite reader for the dashboard API.
  * Opens SQLite with `{ readOnly: true }`, computes ALL P0/P1 analytics offline without requiring
  * a paper-process restart, handles missing files/tables cleanly, and closes immediately.
+ *
+ * Epoch segmentation:
+ * - Headline stats, calibration, kill switches (K1-K6), canary verdict, Fixed-1U & slippage
+ *   shadows, sync telemetry, and day counts strictly evaluate on clean samples (`ts >= epochStartMs`).
+ * - Pre-epoch samples (`ts < epochStartMs`) are aggregated strictly into `referenceSegment` and
+ *   NEVER mixed into headline numbers or decision gates.
  */
 export function readDashboardSnapshot(options: DashboardReaderOptions): DashboardPayload {
   const nowMs = options.nowMs ?? Date.now();
   const replicates = options.bootstrapReplicates ?? 600;
+  const epochStartMs = options.epochStartMs ?? EPOCH_START_MS;
 
   const dbSizeBytes =
     getFileSizeSafe(options.dbPath) +
@@ -581,7 +1076,7 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
   const logSizeBytes = getDirSizeRecursive(options.jsonlDir);
 
   if (!existsSync(options.dbPath)) {
-    return buildEmptyPayload(nowMs, false, null, dbSizeBytes, logSizeBytes);
+    return buildEmptyPayload(nowMs, false, null, dbSizeBytes, logSizeBytes, epochStartMs);
   }
 
   let db: DatabaseSync | null = null;
@@ -699,24 +1194,25 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
         breakerFlags,
       };
     } else {
-      topBar = buildEmptyPayload(nowMs, true, null, dbSizeBytes, logSizeBytes).topBar;
+      topBar = buildEmptyPayload(nowMs, true, null, dbSizeBytes, logSizeBytes, epochStartMs).topBar;
     }
 
-    // 2. Rounds metadata map (for fee rate, lock release time, vol calibration, & settlement basis residual)
+    // 2. Rounds metadata map (all rounds for fee/lock lookup; epoch-partitioned for day counts & residuals)
     const roundCols = getColumns('rounds');
-    const roundMetaMap = new Map<
-      string,
-      {
-        utcDay: string;
-        s0: number;
-        endPrice: number | null;
-        endsAtMs: number;
-        resolvedAtMs: number | null;
-        feeRate: number;
-      }
-    >();
+    const roundMetaMap = new Map<string, RoundMeta>();
     const roundSettlementResiduals: number[] = [];
-    const observedDaysSet = new Set<string>();
+    const cleanObservedDaysSet = new Set<string>();
+    const refObservedDaysSet = new Set<string>();
+    let cleanRoundCount = 0;
+    let refRoundCount = 0;
+    let refFirstTsMs: number | null = null;
+    let refLastTsMs: number | null = null;
+
+    const noteRefTs = (ts: number): void => {
+      if (!Number.isFinite(ts)) return;
+      if (refFirstTsMs === null || ts < refFirstTsMs) refFirstTsMs = ts;
+      if (refLastTsMs === null || ts > refLastTsMs) refLastTsMs = ts;
+    };
 
     if (hasTable('rounds')) {
       const residCol = roundCols.has('settlement_basis_residual_bps')
@@ -724,14 +1220,15 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
         : 'NULL AS settlement_basis_residual_bps';
       const rRows = db
         .prepare(
-          `SELECT round_id, utc_day, s0, end_price, ends_at_ms, resolved_at_ms, fee_rate_bps, ${residCol}
+          `SELECT round_id, utc_day, starts_at_ms, s0, end_price, ends_at_ms, resolved_at_ms, fee_rate_bps, ${residCol}
            FROM rounds ORDER BY starts_at_ms ASC`,
         )
         .all() as Array<Record<string, unknown>>;
       for (const r of rRows) {
+        const startsAtMs = Number(r.starts_at_ms);
         const utcDay = String(r.utc_day);
-        observedDaysSet.add(utcDay);
         roundMetaMap.set(String(r.round_id), {
+          startsAtMs,
           utcDay,
           s0: Number(r.s0),
           endPrice: r.end_price === null ? null : Number(r.end_price),
@@ -739,19 +1236,29 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
           resolvedAtMs: r.resolved_at_ms === null ? null : Number(r.resolved_at_ms),
           feeRate: Number(r.fee_rate_bps ?? 200) / 10000,
         });
-        if (r.settlement_basis_residual_bps !== null) {
-          const v = Number(r.settlement_basis_residual_bps);
-          if (Number.isFinite(v)) roundSettlementResiduals.push(v);
+        if (startsAtMs >= epochStartMs) {
+          cleanRoundCount++;
+          cleanObservedDaysSet.add(utcDay);
+          if (r.settlement_basis_residual_bps !== null) {
+            const v = Number(r.settlement_basis_residual_bps);
+            if (Number.isFinite(v)) roundSettlementResiduals.push(v);
+          }
+        } else {
+          refRoundCount++;
+          refObservedDaysSet.add(utcDay);
+          noteRefTs(startsAtMs);
         }
       }
     }
-    const observedDaysSorted = [...observedDaysSet].sort();
+    const observedDaysSorted = [...cleanObservedDaysSet].sort();
     const elapsedDays = observedDaysSorted.length;
     const latestUtcDay =
       observedDaysSorted.length > 0 ? observedDaysSorted[observedDaysSorted.length - 1]! : null;
+    const refObservedDaysCount = refObservedDaysSet.size;
 
-    // 3. Calibration snapshots + per-round sigma_eff (for vol calibration ratio) + simultaneous oracle residual fallback
+    // 3. Calibration snapshots + per-round sigma_eff (epoch-segmented: clean vs reference)
     const calRows: ResolvedCalibrationRow[] = [];
+    const refCalRows: ResolvedCalibrationRow[] = [];
     const sigmaByRound = new Map<string, number[]>();
     const snapshotOracleResiduals: number[] = [];
 
@@ -768,7 +1275,8 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
         .all() as Array<Record<string, unknown>>;
       for (const r of rows) {
         const rid = String(r.round_id);
-        calRows.push({
+        const capturedAtMs = Number(r.captured_at_ms);
+        const calItem: ResolvedCalibrationRow = {
           roundId: rid,
           utcDay: String(r.utc_day),
           targetTauSec: Number(r.target_tau_sec),
@@ -781,27 +1289,33 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
           outcome: String(r.outcome) as RoundOutcome,
           yUp: Number(r.y_up),
           yUpFlat05: Number(r.y_up_flat05),
-        });
-        const sigEff = Number(r.sigma_eff);
-        if (Number.isFinite(sigEff) && sigEff > 0) {
-          let arr = sigmaByRound.get(rid);
-          if (!arr) {
-            arr = [];
-            sigmaByRound.set(rid, arr);
+        };
+        if (capturedAtMs >= epochStartMs) {
+          calRows.push(calItem);
+          const sigEff = Number(r.sigma_eff);
+          if (Number.isFinite(sigEff) && sigEff > 0) {
+            let arr = sigmaByRound.get(rid);
+            if (!arr) {
+              arr = [];
+              sigmaByRound.set(rid, arr);
+            }
+            arr.push(sigEff);
           }
-          arr.push(sigEff);
-        }
-        // Fallback simultaneous oracle print residual when rounds.settlement_basis_residual_bps is absent
-        if (
-          r.oracle_price !== null &&
-          r.oracle_ts_ms !== null &&
-          Math.abs(Number(r.captured_at_ms) - Number(r.oracle_ts_ms)) <= 2000
-        ) {
-          const op = Number(r.oracle_price);
-          const stVal = Number(r.st);
-          if (op > 0 && stVal > 0) {
-            snapshotOracleResiduals.push(Math.log(op / stVal) * 1e4);
+          // Fallback simultaneous oracle print residual when rounds.settlement_basis_residual_bps is absent
+          if (
+            r.oracle_price !== null &&
+            r.oracle_ts_ms !== null &&
+            Math.abs(capturedAtMs - Number(r.oracle_ts_ms)) <= 2000
+          ) {
+            const op = Number(r.oracle_price);
+            const stVal = Number(r.st);
+            if (op > 0 && stVal > 0) {
+              snapshotOracleResiduals.push(Math.log(op / stVal) * 1e4);
+            }
           }
+        } else {
+          refCalRows.push(calItem);
+          noteRefTs(capturedAtMs);
         }
       }
     }
@@ -809,7 +1323,7 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
     const volRounds: RoundVolInput[] = [];
     for (const [roundId, sigmas] of sigmaByRound.entries()) {
       const meta = roundMetaMap.get(roundId);
-      if (!meta || meta.endPrice === null) continue;
+      if (!meta || meta.endPrice === null || meta.startsAtMs < epochStartMs) continue;
       volRounds.push({
         roundId,
         utcDay: meta.utcDay,
@@ -828,6 +1342,41 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
     const gammaFit = fitBayesianMarketFusion(calRows);
     const calibrationBins = buildCalibrationBins(calRows, useFlat05, 10);
     const allTimeVol = computeVolatilityCalibrationRatio(volRounds);
+
+    // Reference calibration (evaluated strictly on refCalRows; skipped when empty to keep soak RSS flat)
+    let refCalibration: DashboardReferenceCalibration;
+    if (refCalRows.length > 0) {
+      const refCalEval = evaluateClusteredCalibration(refCalRows, {
+        replicates: Math.min(300, replicates),
+        seed: STRATEGY_SPEC_V2_1.decisionGates.bootstrapSeed,
+        useFlat05Target: useFlat05,
+      });
+      const refGammaFit = fitBayesianMarketFusion(refCalRows);
+      refCalibration = {
+        gamma: refGammaFit.trainRounds > 0 ? refGammaFit.gammaHatUnconstrained : null,
+        gammaFrozen: refGammaFit.trainRounds > 0 ? refGammaFit.gammaFrozen : null,
+        gammaSe: refGammaFit.trainRounds > 0 ? refGammaFit.gammaSe : null,
+        gammaProbGt010: refGammaFit.trainRounds > 0 ? refGammaFit.gammaProbGt010 : null,
+        alpha: refGammaFit.trainRounds > 0 ? refGammaFit.alphaHat : null,
+        alphaSe: refGammaFit.trainRounds > 0 ? refGammaFit.alphaSe : null,
+        modelLogLoss: safeFinite(refCalEval.modelLogLoss),
+        marketLogLoss: safeFinite(refCalEval.marketLogLoss),
+        deltaLogLoss: safeFinite(refCalEval.deltaLogLoss.estimate),
+        deltaLogLossCiLow: safeFinite(refCalEval.deltaLogLoss.ciLow),
+        deltaLogLossCiHigh: safeFinite(refCalEval.deltaLogLoss.ciHigh),
+        modelBrier: safeFinite(refCalEval.modelBrier),
+        marketBrier: safeFinite(refCalEval.marketBrier),
+        deltaBrier: safeFinite(refCalEval.deltaBrier.estimate),
+        roundCount: refCalEval.roundCount,
+        snapshotCount: refCalEval.snapshotCount,
+        observedDays: refObservedDaysCount,
+      };
+    } else {
+      refCalibration = {
+        ...buildEmptyReferenceSegment(flatPayoutPrimary).calibration,
+        observedDays: refObservedDaysCount,
+      };
+    }
 
     const driftAnchor =
       latestUtcDay ??
@@ -881,60 +1430,15 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
             ? 'warn'
             : 'ok';
 
-    // 4. Trade Signals (Layer 2 + Items 1, 2, 5, 6)
+    // 4. Trade Signals (Layer 2 + Items 1, 2, 5, 6) — strictly partitioned by epochStartMs
     const targetTracks: SignalTrack[] = [
       'PRIMARY_500MS',
       'SHADOW_LAT_800MS',
       'SHADOW_LAT_0MS',
       'SHADOW_EXCLUDED',
     ];
-    const signalsByTrack: Record<string, DashboardTrackSignals> = {};
-    for (const t of targetTracks) signalsByTrack[t] = emptyTrackSignals(t);
-
-    interface RawTradeRow {
-      signal_id: string;
-      round_id: string;
-      track: SignalTrack;
-      t0_ms: number;
-      side: Side;
-      p_final: number;
-      net_edge: number;
-      t0_ask: number;
-      t0_depth_usd: number;
-      fill_at_ms: number | null;
-      fill_fraction: number | null;
-      filled_shares: number | null;
-      vwap_fill: number | null;
-      cost_fill: number | null;
-      fill_skip_reason: string | null;
-      fill_l2_asks_json: string | null;
-      fill_spot_price: number | null;
-      bump_ask: number | null;
-      markout_bump: number | null;
-      post_bump_mid_drift: number | null;
-      post_bump_ask_shift: number | null;
-      post_bump_spread_change: number | null;
-      post_bump_depth_change_usd: number | null;
-      markout_5s_mid: number | null;
-      markout_5s_gross: number | null;
-      markout_5s_net: number | null;
-      markout_15s_mid: number | null;
-      markout_15s_gross: number | null;
-      unfilled_markout_5s: number | null;
-      unfilled_markout_15s: number | null;
-      outcome: RoundOutcome | null;
-      pnl_primary: number | null;
-      excluded: number;
-      exclusion_reasons_json: string;
-      resolved: number;
-    }
-
-    const primaryFilledPnls: number[] = [];
-    const primaryM5Gross: number[] = [];
-    const primaryM15Gross: number[] = [];
-    const primaryLockIntervals: CapitalLockInterval[] = [];
-    const primarySlippageInputs: SlippageShadowInputSignal[] = [];
-    const primaryFixed1uInputs: FixedNotionalInputSignal[] = [];
+    const cleanTradeRows: RawTradeRow[] = [];
+    const refTradeRows: RawTradeRow[] = [];
 
     if (hasTable('trade_signals')) {
       const sigCols = getColumns('trade_signals');
@@ -959,293 +1463,84 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
         )
         .all() as unknown as RawTradeRow[];
 
-      const grouped = new Map<SignalTrack, RawTradeRow[]>();
-      for (const t of targetTracks) grouped.set(t, []);
       for (const row of allSigs) {
-        grouped.get(row.track)?.push(row);
-      }
-
-      for (const track of targetTracks) {
-        const list = grouped.get(track) ?? [];
-        const res = emptyTrackSignals(track);
-        res.triggerCount = list.length;
-
-        let cumPnl = 0;
-        let unfilledDirCorrect = 0;
-        let unfilledDirTotal = 0;
-        const m5g: number[] = [];
-        const m5n: number[] = [];
-        const m15g: number[] = [];
-        const unfM5: number[] = [];
-        const unfM15: number[] = [];
-        const mBump: number[] = [];
-        const pbMid: number[] = [];
-        const pbAsk: number[] = [];
-        const pbSpread: number[] = [];
-        const pbDepth: number[] = [];
-        let quotePulledEligible = 0;
-        let quotePulledCount = 0;
-
-        const sizingInputs: SizingShadowInputTrade[] = [];
-
-        for (const r of list) {
-          const isResolved = Number(r.resolved) === 1;
-          const ff = r.fill_fraction === null ? null : Number(r.fill_fraction);
-          const pnl = r.pnl_primary === null ? null : Number(r.pnl_primary);
-          const rMeta = roundMetaMap.get(String(r.round_id));
-
-          // Item 6: 150ms -> 500ms cancel / spread drift metrics
-          if (r.post_bump_mid_drift !== null) pbMid.push(Number(r.post_bump_mid_drift));
-          if (r.post_bump_ask_shift !== null) pbAsk.push(Number(r.post_bump_ask_shift));
-          if (r.post_bump_spread_change !== null) pbSpread.push(Number(r.post_bump_spread_change));
-          if (r.post_bump_depth_change_usd !== null) {
-            pbDepth.push(Number(r.post_bump_depth_change_usd));
-          }
-          if (r.bump_ask !== null && Number(r.bump_ask) <= Number(r.t0_ask) + 1e-12 && ff !== null) {
-            quotePulledEligible++;
-            if (ff === 0) quotePulledCount++;
-          }
-
-          const parsedL2Asks = parseL2AsksJson(r.fill_l2_asks_json);
-
-          // Slippage & Fixed-1U shadow inputs (strictly PRIMARY_500MS only; missing L2 counted as excludedNoL2)
-          if (track === 'PRIMARY_500MS') {
-            const rowFeeRate = rMeta?.feeRate ?? STRATEGY_SPEC_V2_1.trigger.defaultFeeRate;
-            primarySlippageInputs.push({
-              signalId: String(r.signal_id),
-              track: r.track,
-              side: r.side,
-              t0Ask: Number(r.t0_ask),
-              pFinal: Number(r.p_final),
-              feeRate: rowFeeRate,
-              asksAtFill: parsedL2Asks,
-              markout5sMid: r.markout_5s_mid === null ? null : Number(r.markout_5s_mid),
-              markout15sMid: r.markout_15s_mid === null ? null : Number(r.markout_15s_mid),
-              resolved: isResolved,
-              outcome: r.outcome,
-            });
-            primaryFixed1uInputs.push({
-              signalId: String(r.signal_id),
-              track: r.track,
-              side: r.side,
-              t0Ask: Number(r.t0_ask),
-              feeRate: rowFeeRate,
-              asksAtFill: parsedL2Asks,
-              resolved: isResolved,
-              outcome: r.outcome,
-              primaryFillFraction: ff,
-              primaryPnl: pnl,
-            });
-          }
-
-          // Item 1: Sizing shadow input for resolved signals
-          if (isResolved && r.outcome !== null) {
-            sizingInputs.push({
-              signalId: String(r.signal_id),
-              side: r.side,
-              t0Ask: Number(r.t0_ask),
-              t0DepthUsd: Number(r.t0_depth_usd),
-              feeRate: rMeta?.feeRate ?? STRATEGY_SPEC_V2_1.trigger.defaultFeeRate,
-              fillFractionQ1: ff,
-              vwapFillQ1: r.vwap_fill === null ? null : Number(r.vwap_fill),
-              costFillQ1: r.cost_fill === null ? null : Number(r.cost_fill),
-              asksAtFill: parsedL2Asks,
-              outcome: r.outcome,
-            });
-          }
-
-          if (!isResolved && ff === null && r.fill_skip_reason === null) {
-            res.pendingCount++;
-          } else if (ff === null) {
-            res.missingBookCount++;
-          } else if (ff > 0) {
-            res.filledCount++;
-            if (r.markout_5s_gross !== null) m5g.push(Number(r.markout_5s_gross));
-            if (r.markout_5s_net !== null) m5n.push(Number(r.markout_5s_net));
-            if (r.markout_15s_gross !== null) m15g.push(Number(r.markout_15s_gross));
-
-            if (track === 'PRIMARY_500MS') {
-              // Item 5: Capital lock interval for primary filled trade
-              const fillMs = r.fill_at_ms !== null ? Number(r.fill_at_ms) : Number(r.t0_ms) + 500;
-              const releaseMs =
-                rMeta?.resolvedAtMs ?? rMeta?.endsAtMs ?? nowMs;
-              const lockedCap =
-                (r.filled_shares !== null ? Number(r.filled_shares) : ff) *
-                (r.cost_fill !== null ? Number(r.cost_fill) : Number(r.t0_ask));
-              primaryLockIntervals.push({
-                fillAtMs: fillMs,
-                releaseAtMs: releaseMs,
-                capitalUsd: Math.max(0, lockedCap),
-                resolved: isResolved && rMeta?.resolvedAtMs !== null && rMeta?.resolvedAtMs !== undefined,
-              });
-
-              if (isResolved) {
-                if (pnl !== null) primaryFilledPnls.push(pnl);
-                if (r.markout_5s_gross !== null) primaryM5Gross.push(Number(r.markout_5s_gross));
-                if (r.markout_15s_gross !== null) primaryM15Gross.push(Number(r.markout_15s_gross));
-              }
-            }
-
-            if (isResolved && pnl !== null && r.outcome !== null) {
-              cumPnl += pnl;
-              if (r.outcome === 'FLAT') res.flatCount++;
-              else if (r.outcome === r.side) res.winCount++;
-              else res.lossCount++;
-              res.equityCurve.push({
-                idx: res.equityCurve.length + 1,
-                tsMs: Number(r.t0_ms),
-                roundId: String(r.round_id),
-                pnl,
-                cumPnl,
-                side: r.side,
-                outcome: r.outcome,
-              });
-            }
-          } else {
-            res.unfilledCount++;
-            // Item 2: Read-only counterfactual markout on unfilled orders (works on pre-restart DBs!)
-            const u5 =
-              r.unfilled_markout_5s !== null
-                ? Number(r.unfilled_markout_5s)
-                : r.markout_5s_mid !== null
-                  ? Number(r.markout_5s_mid) - Number(r.t0_ask)
-                  : null;
-            const u15 =
-              r.unfilled_markout_15s !== null
-                ? Number(r.unfilled_markout_15s)
-                : r.markout_15s_mid !== null
-                  ? Number(r.markout_15s_mid) - Number(r.t0_ask)
-                  : null;
-            if (u5 !== null) unfM5.push(u5);
-            if (u15 !== null) unfM15.push(u15);
-
-            if (isResolved && (r.outcome === 'UP' || r.outcome === 'DOWN')) {
-              unfilledDirTotal++;
-              if (r.outcome === r.side) unfilledDirCorrect++;
-            }
-          }
-
-          if (r.markout_bump !== null) {
-            mBump.push(Number(r.markout_bump));
-          }
+        const t0Ms = Number(row.t0_ms);
+        if (t0Ms >= epochStartMs) {
+          cleanTradeRows.push(row);
+        } else {
+          refTradeRows.push(row);
+          noteRefTs(t0Ms);
         }
-
-        res.cumulativePnl = cumPnl;
-        const resolvedFilledTotal = res.winCount + res.lossCount + res.flatCount;
-        res.winRate =
-          resolvedFilledTotal > 0 ? res.winCount / resolvedFilledTotal : null;
-        res.unfilledResolvedDirectionalCount = unfilledDirTotal;
-        res.unfilledDirectionAccuracy =
-          unfilledDirTotal > 0 ? unfilledDirCorrect / unfilledDirTotal : null;
-        res.avgMarkout5s = m5g.length > 0 ? mean(m5g) : null;
-        res.avgMarkout5sNet = m5n.length > 0 ? mean(m5n) : null;
-        res.avgMarkout15s = m15g.length > 0 ? mean(m15g) : null;
-        res.avgUnfilledMarkout5s = unfM5.length > 0 ? mean(unfM5) : null;
-        res.avgUnfilledMarkout15s = unfM15.length > 0 ? mean(unfM15) : null;
-        res.adverseSelectionGap5s =
-          res.avgMarkout5s !== null && res.avgUnfilledMarkout5s !== null
-            ? res.avgMarkout5s - res.avgUnfilledMarkout5s
-            : null;
-        res.adverseSelectionGap15s =
-          res.avgMarkout15s !== null && res.avgUnfilledMarkout15s !== null
-            ? res.avgMarkout15s - res.avgUnfilledMarkout15s
-            : null;
-        res.avgMarkoutBump = mBump.length > 0 ? mean(mBump) : null;
-
-        res.postBumpSegment = {
-          sampleCount: Math.max(pbMid.length, pbAsk.length, pbSpread.length),
-          meanMidDrift: pbMid.length > 0 ? mean(pbMid) : null,
-          meanAskShift: pbAsk.length > 0 ? mean(pbAsk) : null,
-          meanSpreadChange: pbSpread.length > 0 ? mean(pbSpread) : null,
-          meanDepthChangeUsd: pbDepth.length > 0 ? mean(pbDepth) : null,
-          quotePulledEligibleCount: quotePulledEligible,
-          quotePulledRate:
-            quotePulledEligible > 0 ? quotePulledCount / quotePulledEligible : null,
-        };
-
-        res.sizingShadows = SHADOW_NOTIONAL_SIZES_USD.map((notionalUsd) =>
-          summarizeSizingShadow(sizingInputs, notionalUsd, flatPayoutPrimary),
-        );
-
-        const recent = list.slice(-50).reverse();
-        res.recentSignals = recent.map((r) => {
-          const ff = r.fill_fraction === null ? null : Number(r.fill_fraction);
-          const isResolved = Number(r.resolved) === 1;
-          let fillStatus: RecentSignalItem['fillStatus'];
-          if (ff === null && r.fill_skip_reason) fillStatus = 'MISSING_BOOK';
-          else if (ff === null && !isResolved) fillStatus = 'PENDING';
-          else if (ff === null) fillStatus = 'MISSING_BOOK';
-          else if (ff >= 0.999) fillStatus = 'FILLED';
-          else if (ff > 0) fillStatus = 'PARTIAL';
-          else fillStatus = 'UNFILLED';
-
-          let reasons: string[] = [];
-          try {
-            reasons = JSON.parse(String(r.exclusion_reasons_json ?? '[]')) as string[];
-          } catch {
-            reasons = [];
-          }
-
-          const unfilledM5 =
-            ff === 0
-              ? r.unfilled_markout_5s !== null
-                ? Number(r.unfilled_markout_5s)
-                : r.markout_5s_mid !== null
-                  ? Number(r.markout_5s_mid) - Number(r.t0_ask)
-                  : null
-              : null;
-          const unfilledM15 =
-            ff === 0
-              ? r.unfilled_markout_15s !== null
-                ? Number(r.unfilled_markout_15s)
-                : r.markout_15s_mid !== null
-                  ? Number(r.markout_15s_mid) - Number(r.t0_ask)
-                  : null
-              : null;
-
-          return {
-            signalId: String(r.signal_id),
-            t0Ms: Number(r.t0_ms),
-            roundId: String(r.round_id),
-            side: r.side,
-            netEdge: Number(r.net_edge),
-            t0Ask: Number(r.t0_ask),
-            fillFraction: ff,
-            fillSkipReason: r.fill_skip_reason === null ? null : String(r.fill_skip_reason),
-            fillStatus,
-            pnl: r.pnl_primary === null ? null : Number(r.pnl_primary),
-            markout5s: r.markout_5s_gross === null ? null : Number(r.markout_5s_gross),
-            unfilledMarkout5s: unfilledM5,
-            unfilledMarkout15s: unfilledM15,
-            markoutBump: r.markout_bump === null ? null : Number(r.markout_bump),
-            outcome: r.outcome,
-            excluded: Number(r.excluded) === 1,
-            exclusionReasons: reasons,
-          };
-        });
-
-        signalsByTrack[track] = res;
       }
     }
 
-    const capitalOccupancy = computeCapitalOccupancy(primaryLockIntervals, elapsedDays);
-    const slippageShadow = evaluateSlippageShadow(primarySlippageInputs, flatPayoutPrimary);
-    const fixedNotionalShadow = evaluateFixedNotionalShadow(
-      primaryFixed1uInputs,
+    const cleanAgg = aggregateTrackSignals({
+      rows: cleanTradeRows,
+      targetTracks,
+      roundMetaMap,
       flatPayoutPrimary,
+      nowMs,
+    });
+    const signalsByTrack = cleanAgg.signalsByTrack;
+    const primaryFilledPnls = cleanAgg.primaryFilledPnls;
+    const primaryM5Gross = cleanAgg.primaryM5Gross;
+    const primaryM15Gross = cleanAgg.primaryM15Gross;
+
+    const capitalOccupancy = computeCapitalOccupancy(cleanAgg.primaryLockIntervals, elapsedDays);
+    const slippageShadow = evaluateSlippageShadow(
+      cleanAgg.primarySlippageInputs,
+      flatPayoutPrimary,
+      { minTsMs: epochStartMs },
+    );
+    const fixedNotionalShadow = evaluateFixedNotionalShadow(
+      cleanAgg.primaryFixed1uInputs,
+      flatPayoutPrimary,
+      { minTsMs: epochStartMs },
     );
 
-    // 5. Sync Telemetry (pre-aggregated 1m columns + 14-day window; zero full-history JSON.parse)
+    const refAgg = aggregateTrackSignals({
+      rows: refTradeRows,
+      targetTracks,
+      roundMetaMap,
+      flatPayoutPrimary,
+      nowMs,
+    });
+    const refSlippageShadow = evaluateSlippageShadow(
+      refAgg.primarySlippageInputs,
+      flatPayoutPrimary,
+      { maxTsMsExclusive: epochStartMs },
+    );
+    const refFixedNotionalShadow = evaluateFixedNotionalShadow(
+      refAgg.primaryFixed1uInputs,
+      flatPayoutPrimary,
+      { maxTsMsExclusive: epochStartMs },
+    );
+    const refHasData = refRoundCount > 0 || refCalRows.length > 0 || refTradeRows.length > 0;
+    const referenceSegment: DashboardReferenceSegment = {
+      hasData: refHasData,
+      label: REFERENCE_SEGMENT_LABEL,
+      disclaimer: EPOCH_REASON,
+      roundCount: refRoundCount,
+      observedDays: refObservedDaysCount,
+      firstTsMs: refFirstTsMs,
+      lastTsMs: refLastTsMs,
+      signalsByTrack: refAgg.signalsByTrack,
+      slippageShadow: refSlippageShadow,
+      fixedNotionalShadow: refFixedNotionalShadow,
+      calibration: refCalibration,
+    };
+
+    // 5. Sync Telemetry (clean epoch only, pre-aggregated 1m columns + 14-day window; zero full-history JSON.parse)
     const SYNC_WINDOW_MS = 14 * 86_400_000;
     const weightedPoints: Array<{ value: number; weight: number }> = [];
     let syncSampleCount = 0;
 
     if (hasTable('sync_telemetry_1m')) {
       const maxRow = db
-        .prepare(`SELECT MAX(minute_ts_ms) AS max_ts FROM sync_telemetry_1m`)
-        .get() as { max_ts: number | null } | undefined;
+        .prepare(`SELECT MAX(minute_ts_ms) AS max_ts FROM sync_telemetry_1m WHERE minute_ts_ms >= ?`)
+        .get(epochStartMs) as { max_ts: number | null } | undefined;
       if (maxRow && maxRow.max_ts !== null) {
-        const cutoffMs = Number(maxRow.max_ts) - SYNC_WINDOW_MS;
+        const cutoffMs = Math.max(epochStartMs, Number(maxRow.max_ts) - SYNC_WINDOW_MS);
         const rows1m = db
           .prepare(
             `SELECT sample_count, sync_p50_ms, sync_p95_ms, sync_p99_ms, sync_max_ms
@@ -1274,10 +1569,10 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
     }
     if (hasTable('sync_telemetry')) {
       const maxLegacy = db
-        .prepare(`SELECT MAX(ts_ms) AS max_ts FROM sync_telemetry`)
-        .get() as { max_ts: number | null } | undefined;
+        .prepare(`SELECT MAX(ts_ms) AS max_ts FROM sync_telemetry WHERE ts_ms >= ?`)
+        .get(epochStartMs) as { max_ts: number | null } | undefined;
       if (maxLegacy && maxLegacy.max_ts !== null) {
-        const cutoffMs = Number(maxLegacy.max_ts) - SYNC_WINDOW_MS;
+        const cutoffMs = Math.max(epochStartMs, Number(maxLegacy.max_ts) - SYNC_WINDOW_MS);
         const legacy = db
           .prepare(`SELECT sync_lag_ms FROM sync_telemetry WHERE ts_ms >= ?`)
           .all(cutoffMs) as Array<{ sync_lag_ms: number }>;
@@ -1546,6 +1841,13 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
       hasData,
       dbReadable: true,
       dbError: null,
+      epoch: buildEpochMeta(epochStartMs, {
+        cleanRoundCount,
+        cleanSignalCount: cleanTradeRows.length,
+        referenceRoundCount: refRoundCount,
+        referenceSignalCount: refTradeRows.length,
+        hasReferenceData: refHasData,
+      }),
       topBar,
       signalsByTrack,
       slippageShadow,
@@ -1608,6 +1910,7 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
         specVersion,
         specHash,
       },
+      referenceSegment,
     };
   } catch (err) {
     return buildEmptyPayload(
@@ -1616,6 +1919,7 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
       err instanceof Error ? err.message : String(err),
       dbSizeBytes,
       logSizeBytes,
+      epochStartMs,
     );
   } finally {
     try {
