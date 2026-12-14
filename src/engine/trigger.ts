@@ -1,6 +1,11 @@
 import { STRATEGY_SPEC_V2_1 } from '../config/specV21.ts';
 import type { BasisBreakerStatus } from '../math/basis.ts';
-import { computeEntryCost0, type DualSideBook, type Side } from '../math/orderbook.ts';
+import {
+  buildSidePendingObservation,
+  computeEntryCost0,
+  type DualSideBook,
+  type Side,
+} from '../math/orderbook.ts';
 import type { ProbabilityOutput } from '../math/probability.ts';
 import type { SignalTrack, TradeSignalRecord } from '../storage/store.ts';
 import { toUtcDay } from '../storage/store.ts';
@@ -269,6 +274,8 @@ export class TriggerEngine {
     const emittedSignals: TradeSignalRecord[] = [];
     const utcDay = toUtcDay(input.nowMs);
     const bumpDelayMs = input.bumpDelayMs ?? 0;
+    const t0PendingObs = buildSidePendingObservation(candidateSide, input.book.pendingComparison);
+    const t0PendingComparisonJson = t0PendingObs ? JSON.stringify(t0PendingObs) : null;
 
     const makeSignal = (opts: {
       track: SignalTrack;
@@ -313,6 +320,7 @@ export class TriggerEngine {
       netEdge: bestNetEdge,
       deltaLogit,
       syncLagMs: input.syncLagMs,
+      t0PendingComparisonJson,
     });
 
     const canRecordOrder =

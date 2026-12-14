@@ -226,16 +226,19 @@ function seedRoundWithSignalAndCal(params: {
   );
 }
 
-describe('Sample Epoch Segmentation (2026-12-14T16:37:00+08:00 / deploy 57798da)', () => {
-  it('1) Shared EPOCH_START_MS constant matches exact UTC boundary and preserves Strategy v2.2-prelaunch spec untouched', () => {
-    assert.equal(EPOCH_START_ISO, '2026-12-14T16:37:00+08:00');
-    assert.equal(EPOCH_START_UTC_ISO, '2026-12-14T08:37:00.000Z');
-    assert.equal(EPOCH_START_MS, Date.UTC(2026, 11, 14, 8, 37, 0));
-    assert.equal(EPOCH_START_MS, 1_797_237_420_000);
-    assert.equal(EPOCH_DEPLOY_COMMIT, '57798da');
+describe('Sample Epoch Segmentation', () => {
+  it('1) Shared EPOCH_START_MS derives cleanly from single EPOCH_START_ISO after 2026-12-14T18:22+08 and preserves Strategy v2.2-prelaunch spec untouched', () => {
+    assert.equal(EPOCH_START_MS, Date.parse(EPOCH_START_ISO));
+    assert.equal(EPOCH_START_UTC_ISO, new Date(EPOCH_START_MS).toISOString());
+    assert.ok(
+      EPOCH_START_MS > Date.parse('2026-12-14T18:22:00+08:00'),
+      `EPOCH_START_ISO (${EPOCH_START_ISO}) must be strictly after 2026-12-14T18:22:00+08:00`,
+    );
+    assert.ok(EPOCH_DEPLOY_COMMIT.length > 0);
+    assert.ok(EPOCH_REASON.includes(EPOCH_START_ISO));
     assert.ok(EPOCH_REASON.includes('OOM'));
-    assert.ok(EPOCH_REASON.includes('57798da'));
     assert.ok(REFERENCE_SEGMENT_LABEL.includes('历史参考段'));
+    assert.ok(REFERENCE_SEGMENT_LABEL.includes(EPOCH_START_ISO));
 
     // Exact boundary semantics: ts < EPOCH_START_MS => reference, ts >= EPOCH_START_MS => clean
     assert.equal(isCleanEpochTs(EPOCH_START_MS - 1), false);
@@ -1395,8 +1398,8 @@ describe('Sample Epoch Segmentation (2026-12-14T16:37:00+08:00 / deploy 57798da)
       ...baseInputs,
       m5Count: 85,
       m15Count: 12,
-      markout5sGrossBootstrap: healthyBoot,
-      markout15sGrossBootstrap: negBoot,
+      markout5sNetBootstrap: healthyBoot,
+      markout15sNetBootstrap: negBoot,
     });
     const k2A = crossA.killSwitches.find((k) => k.id === 'K2_MARKOUT_FAST_KILL')!;
     assert.equal(k2A.evaluated, true);
@@ -1408,8 +1411,8 @@ describe('Sample Epoch Segmentation (2026-12-14T16:37:00+08:00 / deploy 57798da)
       ...baseInputs,
       m5Count: 12,
       m15Count: 85,
-      markout5sGrossBootstrap: negBoot,
-      markout15sGrossBootstrap: healthyBoot,
+      markout5sNetBootstrap: negBoot,
+      markout15sNetBootstrap: healthyBoot,
     });
     const k2B = crossB.killSwitches.find((k) => k.id === 'K2_MARKOUT_FAST_KILL')!;
     assert.equal(k2B.evaluated, true);
@@ -1421,8 +1424,8 @@ describe('Sample Epoch Segmentation (2026-12-14T16:37:00+08:00 / deploy 57798da)
       ...baseInputs,
       m5Count: 80,
       m15Count: 12,
-      markout5sGrossBootstrap: negBoot,
-      markout15sGrossBootstrap: healthyBoot,
+      markout5sNetBootstrap: negBoot,
+      markout15sNetBootstrap: healthyBoot,
     });
     assert.equal(killM5.killSwitches.find((k) => k.id === 'K2_MARKOUT_FAST_KILL')!.triggeredOrPassed, true);
     assert.equal(killM5.verdict, 'KILL');
@@ -1431,8 +1434,8 @@ describe('Sample Epoch Segmentation (2026-12-14T16:37:00+08:00 / deploy 57798da)
       ...baseInputs,
       m5Count: 12,
       m15Count: 80,
-      markout5sGrossBootstrap: healthyBoot,
-      markout15sGrossBootstrap: negBoot,
+      markout5sNetBootstrap: healthyBoot,
+      markout15sNetBootstrap: negBoot,
     });
     assert.equal(killM15.killSwitches.find((k) => k.id === 'K2_MARKOUT_FAST_KILL')!.triggeredOrPassed, true);
     assert.equal(killM15.verdict, 'KILL');

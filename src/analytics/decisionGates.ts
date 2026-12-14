@@ -77,6 +77,7 @@ export interface DecisionReport {
   primaryMissingBookCount: number;
   filledPrimaryCount: number;
   syncSampleCount: number;
+  syncInvalidSampleCount: number;
   syncP50Ms: number | null;
   syncP95Ms: number | null;
   syncP99Ms: number | null;
@@ -87,6 +88,8 @@ export interface DecisionReport {
   primaryMarkoutBumpMean: number | null;
   markout5sGrossBootstrap: BootstrapInterval;
   markout15sGrossBootstrap: BootstrapInterval;
+  markout5sNetBootstrap: BootstrapInterval;
+  markout15sNetBootstrap: BootstrapInterval;
   shadow800msEv: number | null;
   momentumFirewall: MomentumFirewallStats;
   killSwitches: GateCheckResult[];
@@ -141,10 +144,11 @@ export interface CoreDecisionGateInputs {
   primaryEvBootstrap: BootstrapInterval;
   m5Count: number;
   m15Count: number;
-  markout5sGrossBootstrap: BootstrapInterval;
-  markout15sGrossBootstrap: BootstrapInterval;
+  markout5sNetBootstrap: BootstrapInterval;
+  markout15sNetBootstrap: BootstrapInterval;
   shadow800msEv: number | null;
   syncSampleCount: number;
+  syncInvalidSampleCount?: number;
   syncP95Ms: number | null;
 }
 
@@ -173,10 +177,11 @@ export function evaluateCoreDecisionGates(inputs: CoreDecisionGateInputs): CoreD
     primaryEvBootstrap,
     m5Count,
     m15Count,
-    markout5sGrossBootstrap,
-    markout15sGrossBootstrap,
+    markout5sNetBootstrap,
+    markout15sNetBootstrap,
     shadow800msEv,
     syncSampleCount,
+    syncInvalidSampleCount = 0,
     syncP95Ms,
   } = inputs;
 
@@ -190,11 +195,11 @@ export function evaluateCoreDecisionGates(inputs: CoreDecisionGateInputs): CoreD
   const k2Evaluated = k2M5Eligible || k2M15Eligible;
   const k2Triggered =
     (k2M5Eligible &&
-      Number.isFinite(markout5sGrossBootstrap.ciHigh) &&
-      markout5sGrossBootstrap.ciHigh < 0) ||
+      Number.isFinite(markout5sNetBootstrap.ciHigh) &&
+      markout5sNetBootstrap.ciHigh < 0) ||
     (k2M15Eligible &&
-      Number.isFinite(markout15sGrossBootstrap.ciHigh) &&
-      markout15sGrossBootstrap.ciHigh < 0);
+      Number.isFinite(markout15sNetBootstrap.ciHigh) &&
+      markout15sNetBootstrap.ciHigh < 0);
 
   const k3Evaluated = elapsedDays >= kCfg.gammaMinDays && gammaFit.trainRounds > 0;
   const k3Triggered = k3Evaluated && gammaFit.gammaProbGt010 < kCfg.gammaMinProb;
@@ -218,10 +223,10 @@ export function evaluateCoreDecisionGates(inputs: CoreDecisionGateInputs): CoreD
     },
     {
       id: 'K2_MARKOUT_FAST_KILL',
-      name: '80笔成交 markout 快杀',
+      name: '80笔成交净 markout 快杀',
       evaluated: k2Evaluated,
       triggeredOrPassed: k2Triggered,
-      detail: `filled=${primaryFilledCount}/${k2MinTrades}, m5(n=${m5Count})=${fmt(markout5sGrossBootstrap.estimate, 5)} (CI_hi=${fmt(markout5sGrossBootstrap.ciHigh, 5)}), m15(n=${m15Count})=${fmt(markout15sGrossBootstrap.estimate, 5)} (CI_hi=${fmt(markout15sGrossBootstrap.ciHigh, 5)})`,
+      detail: `filled=${primaryFilledCount}/${k2MinTrades}, m5_net(n=${m5Count})=${fmt(markout5sNetBootstrap.estimate, 5)} (CI_hi=${fmt(markout5sNetBootstrap.ciHigh, 5)}), m15_net(n=${m15Count})=${fmt(markout15sNetBootstrap.estimate, 5)} (CI_hi=${fmt(markout15sNetBootstrap.ciHigh, 5)})`,
     },
     {
       id: 'K3_GAMMA_COLLAPSE',
@@ -249,7 +254,7 @@ export function evaluateCoreDecisionGates(inputs: CoreDecisionGateInputs): CoreD
       name: '同步 P95 > 2s',
       evaluated: k6Evaluated,
       triggeredOrPassed: k6Triggered,
-      detail: `samples=${syncSampleCount}, syncP95=${syncP95Ms !== null ? `${syncP95Ms.toFixed(1)}ms` : 'N/A'} (cap=${kCfg.syncP95MaxMs}ms)`,
+      detail: `samples=${syncSampleCount}${syncInvalidSampleCount > 0 ? ` (untrusted=${syncInvalidSampleCount}, UNCALIBRATED_CLOCK)` : ''}, syncP95=${syncP95Ms !== null ? `${syncP95Ms.toFixed(1)}ms` : 'N/A'} (cap=${kCfg.syncP95MaxMs}ms)`,
     },
   ];
 
@@ -259,10 +264,10 @@ export function evaluateCoreDecisionGates(inputs: CoreDecisionGateInputs): CoreD
   const p3 =
     primaryFilledCount > 0 && primaryEvBootstrap.probPositive >= pCfg.minEvPositiveProb;
   const p4 =
-    Number.isFinite(markout5sGrossBootstrap.estimate) &&
-    Number.isFinite(markout15sGrossBootstrap.estimate) &&
-    markout5sGrossBootstrap.estimate > 0 &&
-    markout15sGrossBootstrap.estimate > 0;
+    Number.isFinite(markout5sNetBootstrap.estimate) &&
+    Number.isFinite(markout15sNetBootstrap.estimate) &&
+    markout5sNetBootstrap.estimate > 0 &&
+    markout15sNetBootstrap.estimate > 0;
   const p5 = shadow800msEv !== null && shadow800msEv > pCfg.minShadow800msEv;
   const p6 = gammaFit.gammaHatUnconstrained > pCfg.minGamma;
 
@@ -290,10 +295,10 @@ export function evaluateCoreDecisionGates(inputs: CoreDecisionGateInputs): CoreD
     },
     {
       id: 'P4_POSITIVE_MARKOUT',
-      name: '5s & 15s markout > 0',
+      name: '5s & 15s 净 markout > 0',
       evaluated: m5Count > 0 && m15Count > 0,
       triggeredOrPassed: p4,
-      detail: `m5=${fmt(markout5sGrossBootstrap.estimate, 5)}, m15=${fmt(markout15sGrossBootstrap.estimate, 5)}`,
+      detail: `m5_net=${fmt(markout5sNetBootstrap.estimate, 5)}, m15_net=${fmt(markout15sNetBootstrap.estimate, 5)}`,
     },
     {
       id: 'P5_SHADOW_800MS_EV',
@@ -404,16 +409,25 @@ export function evaluateDecisionGates(
     replicates,
     seed + 102,
   );
-  const m5Values = primaryFilled
+  const m5GrossValues = primaryFilled
     .map((r) => r.markout5sGross)
     .filter((v): v is number => v !== null);
-  const m15Values = primaryFilled
+  const m15GrossValues = primaryFilled
     .map((r) => r.markout15sGross)
     .filter((v): v is number => v !== null);
-  const markout5sGrossBootstrap = bootstrapMean(m5Values, replicates, seed + 103);
-  const markout15sGrossBootstrap = bootstrapMean(m15Values, replicates, seed + 104);
+  const m5NetValues = primaryFilled
+    .map((r) => r.markout5sNet)
+    .filter((v): v is number => v !== null);
+  const m15NetValues = primaryFilled
+    .map((r) => r.markout15sNet)
+    .filter((v): v is number => v !== null);
+  const markout5sGrossBootstrap = bootstrapMean(m5GrossValues, replicates, seed + 105);
+  const markout15sGrossBootstrap = bootstrapMean(m15GrossValues, replicates, seed + 106);
+  const markout5sNetBootstrap = bootstrapMean(m5NetValues, replicates, seed + 103);
+  const markout15sNetBootstrap = bootstrapMean(m15NetValues, replicates, seed + 104);
 
   const syncSamples = store.getSyncLagSamples(undefined, cleanFilter);
+  const syncInvalidSampleCount = store.getInvalidSyncSampleCount(undefined, cleanFilter);
   const syncP50Ms = syncSamples.length > 0 ? quantile(syncSamples, 0.5) : null;
   const syncP95Ms = syncSamples.length > 0 ? quantile(syncSamples, 0.95) : null;
   const syncP99Ms = syncSamples.length > 0 ? quantile(syncSamples, 0.99) : null;
@@ -465,12 +479,13 @@ export function evaluateDecisionGates(
     primaryResolvedTriggerCount: primaryRows.length,
     primaryFilledCount: primaryFilled.length,
     primaryEvBootstrap,
-    m5Count: m5Values.length,
-    m15Count: m15Values.length,
-    markout5sGrossBootstrap,
-    markout15sGrossBootstrap,
+    m5Count: m5NetValues.length,
+    m15Count: m15NetValues.length,
+    markout5sNetBootstrap,
+    markout15sNetBootstrap,
     shadow800msEv,
     syncSampleCount: syncSamples.length,
+    syncInvalidSampleCount,
     syncP95Ms,
   });
 
@@ -491,6 +506,7 @@ export function evaluateDecisionGates(
     primaryMissingBookCount: primarySummary.missingBookCount,
     filledPrimaryCount: primaryFilled.length,
     syncSampleCount: syncSamples.length,
+    syncInvalidSampleCount,
     syncP50Ms,
     syncP95Ms,
     syncP99Ms,
@@ -501,6 +517,8 @@ export function evaluateDecisionGates(
     primaryMarkoutBumpMean: primarySummary.markoutBumpMean,
     markout5sGrossBootstrap,
     markout15sGrossBootstrap,
+    markout5sNetBootstrap,
+    markout15sNetBootstrap,
     shadow800msEv,
     momentumFirewall,
     killSwitches,
@@ -552,7 +570,7 @@ export function formatDecisionReportMarkdown(report: DecisionReport): string {
     `- **样本概况**: 运行 \`${report.elapsedDays}\` 天 | 校准轮次 \`${report.calibration.roundCount}\` (${report.calibration.snapshotCount} 快照) | 主轨触发 \`${report.primaryTriggerCount}\` (缺盘口 \`${report.primaryMissingBookCount}\`) | 主轨成交 \`${report.filledPrimaryCount}\``,
   );
   lines.push(
-    `- **同步延迟**: P50=${fmt(report.syncP50Ms, 1)}ms | P95=${fmt(report.syncP95Ms, 1)}ms | P99=${fmt(report.syncP99Ms, 1)}ms (n=${report.syncSampleCount})`,
+    `- **同步延迟**: P50=${fmt(report.syncP50Ms, 1)}ms | P95=${fmt(report.syncP95Ms, 1)}ms | P99=${fmt(report.syncP99Ms, 1)}ms (n=${report.syncSampleCount}${report.syncInvalidSampleCount > 0 ? `, ⚠️ 不可信/未校准样本=${report.syncInvalidSampleCount}` : ''})`,
   );
   lines.push(
     `- **主轨减速带段均值 (t0→t0+delayMs)**: \`${fmt(report.primaryMarkoutBumpMean, 5)}\``,
@@ -587,12 +605,12 @@ export function formatDecisionReportMarkdown(report: DecisionReport): string {
   lines.push('');
   lines.push('## 4. 主轨与影子轨盈亏汇总');
   lines.push(
-    '| Track | 信号数 | 缺盘口 | 成交数 | 有效成交率 | EV (主轨) | EV (平盘Y=0) | EV (平盘Y=0.5) | 减速带段(bump) | 5s Markout(毛) | 15s Markout(毛) |',
+    '| Track | 信号数 | 缺盘口 | 成交数 | 有效成交率 | EV (主轨) | EV (平盘Y=0) | EV (平盘Y=0.5) | 减速带段(bump) | 5s Markout(净) | 15s Markout(净) |',
   );
   lines.push('| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |');
   for (const t of report.tracks) {
     lines.push(
-      `| ${t.track} | ${t.signals} | ${t.missingBookCount} | ${t.filledCount} | ${fmtPct(t.avgFillFraction)} | ${fmt(t.evPrimary, 5)} | ${fmt(t.evFlat0, 5)} | ${fmt(t.evFlat05, 5)} | ${fmt(t.markoutBumpMean, 5)} | ${fmt(t.markout5sGross, 5)} | ${fmt(t.markout15sGross, 5)} |`,
+      `| ${t.track} | ${t.signals} | ${t.missingBookCount} | ${t.filledCount} | ${fmtPct(t.avgFillFraction)} | ${fmt(t.evPrimary, 5)} | ${fmt(t.evFlat0, 5)} | ${fmt(t.evFlat05, 5)} | ${fmt(t.markoutBumpMean, 5)} | ${fmt(t.markout5sNet, 5)} | ${fmt(t.markout15sNet, 5)} |`,
     );
   }
   lines.push('');

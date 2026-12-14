@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { evaluateDecisionGates } from '../src/analytics/decisionGates.ts';
 import { computeRoundSnapshotWeight, runDailyWalkForwardFreeze } from '../src/analytics/walkForward.ts';
+import { EPOCH_START_MS } from '../src/config/epoch.ts';
 import { loadRuntimeConfig, STRATEGY_SPEC_V2_1 } from '../src/config/specV21.ts';
 import { OrderbookHistoryBuffer, PaperTradingEngine } from '../src/engine/paperRunner.ts';
 import { TriggerEngine } from '../src/engine/trigger.ts';
@@ -170,7 +171,8 @@ describe('P0 + P1 + P2 Pre-Launch Regression Suite', () => {
       assert.equal(syncCal.syncLagMs, 80, 'syncLagMs must ignore crossFeedSkewMs on quiet book');
       assert.ok(syncCal.syncLagMs < 2000);
 
-      // When Predict clock is NOT calibrated, even huge raw transit skew is logged ONLY (not in syncLagMs)
+      // When Predict clock is NOT calibrated, do NOT silently degrade to binanceTickAgeMs:
+      // mark syncSampleValid=false and syncLagMs=null (while logging raw transit lag separately)
       const skewedBook = normalizeYesOrderbook({
         marketId: 'm_sync',
         version: 2,
@@ -182,8 +184,9 @@ describe('P0 + P1 + P2 Pre-Launch Regression Suite', () => {
       engine.setPredictClockOffsetMs(null);
       const syncUncal = engine.computeSyncMetrics(nowMs, skewedBook);
       assert.equal(syncUncal.predictClockCalibrated, false);
+      assert.equal(syncUncal.syncSampleValid, false);
       assert.equal(syncUncal.predictTransitLagMs, 3500);
-      assert.equal(syncUncal.syncLagMs, 40, 'uncalibrated transit lag must not enter syncLagMs');
+      assert.equal(syncUncal.syncLagMs, null, 'uncalibrated clock must mark syncLagMs null (not binanceTickAgeMs)');
 
       // Empty newly-opened book with updateTimestampMs=0 must NEVER inject epoch-1970 lag into syncLagMs
       const zeroTsBook = normalizeYesOrderbook({
@@ -440,7 +443,7 @@ describe('P0 + P1 + P2 Pre-Launch Regression Suite', () => {
     try {
       assert.equal(store.flatPayoutPrimary, 0.5);
       const engine = new PaperTradingEngine(store);
-      const tStart = Date.UTC(2026, 11, 14, 9, 0, 0);
+      const tStart = EPOCH_START_MS + 3_600_000;
       // Warm 61m spot so coldStart = false (sigma_eff floors at 0.0003 => +18 USD gives |deltaLogit| ~ 0.55 <= 0.65)
       let p = 100_000;
       for (let s = -3660; s <= 150; s++) {
@@ -876,7 +879,7 @@ describe('P0 + P1 + P2 Pre-Launch Regression Suite', () => {
     const store = new StrategyStore(':memory:');
     try {
       const engine = new PaperTradingEngine(store);
-      const tStart = Date.UTC(2026, 11, 14, 9, 0, 0);
+      const tStart = EPOCH_START_MS + 3_600_000;
       let p = 100_000;
       for (let s = -3660; s <= 150; s++) {
         p = s === 150 ? 100_018 : 100_000 + (s % 2 === 0 ? 5 : -5);

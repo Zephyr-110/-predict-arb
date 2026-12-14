@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
+import { EPOCH_START_MS } from '../src/config/epoch.ts';
 import { readDashboardSnapshot } from '../src/dashboard/reader.ts';
 import { createNonReentrantRunner, RateLimitedLogger } from '../src/engine/paperGuards.ts';
 import {
@@ -710,7 +711,7 @@ describe('Hardening Work Order — Targeted Regression Suite', () => {
   it('3: Engine state checkpoint restores vol & basis on gap<=30s (resets anchors without bridging) and enforces full cold start on gap>30s', () => {
     const store = new StrategyStore(':memory:');
     try {
-      const tSave = Date.UTC(2026, 11, 14, 5, 0, 0);
+      const tSave = EPOCH_START_MS + 3_600_000;
       const engine0 = new PaperTradingEngine(store, {
         symbol: 'BTCUSDT',
         persistLiveState: true,

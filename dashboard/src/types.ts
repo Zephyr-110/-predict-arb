@@ -220,6 +220,9 @@ export interface DashboardHealth {
   syncP95Ms: number | null;
   syncP99Ms: number | null;
   syncSampleCount: number;
+  syncInvalidSampleCount: number;
+  syncClockCalibrated: boolean | null;
+  syncWarning: string | null;
   syncStatus: SemanticStatus;
   wsReconnectCount: number | null;
   predictWsReconnects: number | null;

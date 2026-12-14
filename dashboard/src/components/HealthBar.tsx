@@ -31,14 +31,29 @@ export function HealthBar({ health, lastUpdatedAt }: HealthBarProps) {
 
       <div
         className="health-item"
-        title="近14天1m聚合近似值（保护2C4G内存，不解析全历史明细）；全干净段精确 K6 裁决请以 npm run evaluate 为准"
+        title={
+          health.syncWarning
+            ? `${health.syncWarning}（有效n=${health.syncSampleCount}, 不可信n=${health.syncInvalidSampleCount}）；全干净段精确 K6 裁决请以 npm run evaluate 为准`
+            : `近14天1m聚合近似值（有效n=${health.syncSampleCount}${health.syncInvalidSampleCount > 0 ? `, 不可信n=${health.syncInvalidSampleCount}` : ''}）；全干净段精确 K6 裁决请以 npm run evaluate 为准`
+        }
       >
         <span className="metric-label">同步延迟 P95 (14d近似)</span>
         <span className="health-val mono">
           <span className={`dot is-${health.syncStatus}`} />
-          {health.syncP95Ms !== null ? `${health.syncP95Ms.toFixed(0)} ms` : '—'}
-          {health.syncP50Ms !== null && (
-            <span className="dim"> (P50 {health.syncP50Ms.toFixed(0)})</span>
+          {health.syncP95Ms !== null
+            ? `${health.syncP95Ms.toFixed(0)} ms`
+            : health.syncWarning !== null
+              ? '未校准'
+              : '—'}
+          {health.syncWarning !== null ? (
+            <span className="dim">
+              {' '}
+              (不可信{health.syncInvalidSampleCount > 0 ? ` n=${health.syncInvalidSampleCount}` : ''})
+            </span>
+          ) : (
+            health.syncP50Ms !== null && (
+              <span className="dim"> (P50 {health.syncP50Ms.toFixed(0)})</span>
+            )
           )}
         </span>
       </div>

@@ -1,14 +1,8 @@
 /**
- * Clean sample epoch boundary: 2026-12-14T16:37:00+08:00 (2026-12-14T08:37:00.000Z),
- * corresponding to the hardening deploy (commit 57798da).
- *
- * Why this epoch boundary exists:
- * Pre-epoch data (`ts < EPOCH_START_MS`) was collected prior to the hardening deploy
- * (`57798da`) and is polluted by:
- *   1. Repeated OOM crashes and forced 60-minute volatility cold starts that fragmented
- *      sampling and distorted round/window coverage.
- *   2. Restart overwrite risk on in-flight / same-round `trade_signals` prior to
- *      deterministic `signalId` + `INSERT OR IGNORE` and `roundLocks` recovery.
+ * Single source of truth for the clean sample epoch boundary.
+ * Update ONLY `EPOCH_START_ISO` (and optionally `EPOCH_DEPLOY_COMMIT`) when bumping
+ * the clean epoch boundary before a deploy — `EPOCH_START_MS`, `EPOCH_START_UTC_ISO`,
+ * `EPOCH_REASON`, and `REFERENCE_SEGMENT_LABEL` all derive automatically from it.
  *
  * Segmentation contract:
  * - Clean segment (`ts >= EPOCH_START_MS`): default for ALL headline dashboard stats,
@@ -18,14 +12,12 @@
  *   clearly labeled historical reference view; NEVER mixed into headline numbers
  *   or decision gates.
  */
-export const EPOCH_START_ISO = '2026-12-14T16:37:00+08:00' as const;
-export const EPOCH_START_UTC_ISO = '2026-12-14T08:37:00.000Z' as const;
-export const EPOCH_START_MS = Date.parse(EPOCH_START_ISO); // 1797237420000
-export const EPOCH_DEPLOY_COMMIT = '57798da' as const;
-export const EPOCH_REASON =
-  '2026-12-14 16:37 (+08:00) hardening 部署 (57798da) 样本分界：分界前数据受 OOM 频繁冷启动与重启覆盖风险污染，仅作独立历史参考段展示，绝不混入主口径统计、校准与决策门。' as const;
-export const REFERENCE_SEGMENT_LABEL =
-  '历史参考段（分界前 ts < 2026-12-14 16:37 +08:00 · 不计入主口径与决策门）' as const;
+export const EPOCH_START_ISO = '2026-12-14T19:00:00+08:00' as const;
+export const EPOCH_START_MS = Date.parse(EPOCH_START_ISO);
+export const EPOCH_START_UTC_ISO = new Date(EPOCH_START_MS).toISOString();
+export const EPOCH_DEPLOY_COMMIT = 'post-085eaad' as const;
+export const EPOCH_REASON = `${EPOCH_START_ISO} 干净样本分界 (${EPOCH_DEPLOY_COMMIT})：分界前数据受 OOM 频繁冷启动、重启覆盖风险及口径修正前历史记录污染，仅作独立历史参考段展示，绝不混入主口径统计、校准与决策门。`;
+export const REFERENCE_SEGMENT_LABEL = `历史参考段（分界前 ts < ${EPOCH_START_ISO} · 不计入主口径与决策门）`;
 
 export const MS_PER_DAY = 86_400_000;
 export const FULL_DAY_ROUNDS_5M = 288; // 24h * 12 five-minute rounds/hour

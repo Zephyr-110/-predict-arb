@@ -1,4 +1,4 @@
-import { runDailyWalkForwardFreeze } from '../analytics/walkForward.ts';
+import { loadOrFreezeDailyParams, runDailyWalkForwardFreeze } from '../analytics/walkForward.ts';
 import { EPOCH_START_MS } from '../config/epoch.ts';
 import { loadDotEnv } from '../config/envLoader.ts';
 import { computeSpecHash, loadRuntimeConfig, STRATEGY_SPEC_V2_1 } from '../config/specV21.ts';
@@ -51,9 +51,9 @@ async function main(): Promise<void> {
   }
 
   const today = toUtcDay(startedAtMs);
-  const initFrozen = runDailyWalkForwardFreeze(store, today, startedAtMs);
+  const initFrozen = loadOrFreezeDailyParams(store, today, startedAtMs);
   console.log(
-    `[PAPER] Frozen daily params (${today}, epoch=${EPOCH_START_MS}): alpha=${initFrozen.fusion.alpha.toFixed(4)}, gamma=${initFrozen.fusion.gamma.toFixed(4)}, syncGate=${initFrozen.record.syncGateMs}ms, momFirewall=${initFrozen.record.momentumFirewallEnabled}, trainRounds=${initFrozen.record.trainRounds}`,
+    `[PAPER] ${initFrozen.loadedExisting ? 'Loaded existing clean daily params' : 'Frozen daily params'} (${today}, epoch=${EPOCH_START_MS}): alpha=${initFrozen.fusion.alpha.toFixed(4)}, gamma=${initFrozen.fusion.gamma.toFixed(4)}, syncGate=${initFrozen.record.syncGateMs}ms, momFirewall=${initFrozen.record.momentumFirewallEnabled}, trainRounds=${initFrozen.record.trainRounds}`,
   );
 
   const engine = new PaperTradingEngine(store, {
@@ -239,8 +239,8 @@ async function main(): Promise<void> {
       `[PREDICT-WS] Dropped out-of-order book market=${marketId} version=${incomingVersion} < ${lastVersion}`,
     );
   });
-  // Item 8: PENDING-CMP log disabled by default; when enabled via LOG_PENDING_CMP=true, throttled to 1/60s
-  const logPendingCmpEnabled = (process.env.LOG_PENDING_CMP ?? 'false').toLowerCase() === 'true';
+  // Plan B observability: PENDING-CMP logging enabled by default (disable via LOG_PENDING_CMP=false), throttled to 1/60s
+  const logPendingCmpEnabled = (process.env.LOG_PENDING_CMP ?? 'true').toLowerCase() !== 'false';
   let lastPendingCmpLogMs = 0;
   let pendingCmpSuppressed = 0;
 
@@ -251,7 +251,7 @@ async function main(): Promise<void> {
         if (now - lastPendingCmpLogMs >= 60_000) {
           const pc = book.pendingComparison;
           console.log(
-            `[PENDING-CMP] market=${book.marketId} deducted=${pc.deducted} askLvls=${pc.pendingAskLevels} bidLvls=${pc.pendingBidLevels} rawAsk0=${pc.rawBestAskShares} afterDeductAsk0=${pc.afterDeductBestAskShares} suppressed=${pendingCmpSuppressed}`,
+            `[PENDING-CMP] market=${book.marketId} deducted=${pc.deducted} askLvls=${pc.pendingAskLevels} bidLvls=${pc.pendingBidLevels} askPx=${pc.rawBestAskPrice ?? 'n/a'}->${pc.afterDeductBestAskPrice ?? 'n/a'} rawAsk0=${pc.rawBestAskShares} afterDeductAsk0=${pc.afterDeductBestAskShares} rawBid0=${pc.rawBestBidShares} afterDeductBid0=${pc.afterDeductBestBidShares} suppressed=${pendingCmpSuppressed}`,
           );
           lastPendingCmpLogMs = now;
           pendingCmpSuppressed = 0;

@@ -212,6 +212,9 @@ export interface DashboardHealth {
   syncP95Ms: number | null;
   syncP99Ms: number | null;
   syncSampleCount: number;
+  syncInvalidSampleCount: number;
+  syncClockCalibrated: boolean | null;
+  syncWarning: string | null;
   syncStatus: SemanticStatus;
   wsReconnectCount: number | null;
   predictWsReconnects: number | null;
@@ -392,8 +395,8 @@ function buildEmptyKillSwitches(): DashboardKillSwitch[] {
     },
     {
       id: 'K2_MARKOUT_FAST_KILL',
-      shortName: 'K2 Markout快杀',
-      rule: '80笔成交 markout 显著为负',
+      shortName: 'K2 净Markout快杀',
+      rule: '80笔成交净 markout 显著为负',
       status: 'pending',
       valueText: '0 / 80',
       thresholdText: 'CI上界 ≥ 0',
@@ -618,6 +621,9 @@ function buildEmptyPayload(
       syncP95Ms: null,
       syncP99Ms: null,
       syncSampleCount: 0,
+      syncInvalidSampleCount: 0,
+      syncClockCalibrated: null,
+      syncWarning: null,
       syncStatus: 'pending',
       wsReconnectCount: null,
       predictWsReconnects: null,
@@ -742,6 +748,7 @@ interface RawTradeRow {
   markout_5s_net: number | null;
   markout_15s_mid: number | null;
   markout_15s_gross: number | null;
+  markout_15s_net: number | null;
   unfilled_markout_5s: number | null;
   unfilled_markout_15s: number | null;
   outcome: RoundOutcome | null;
@@ -761,8 +768,8 @@ function aggregateTrackSignals(params: {
   signalsByTrack: Record<string, DashboardTrackSignals>;
   primaryResolvedTriggerCount: number;
   primaryFilledPnls: number[];
-  primaryM5Gross: number[];
-  primaryM15Gross: number[];
+  primaryM5Net: number[];
+  primaryM15Net: number[];
   shadow800ResolvedFilledPnls: number[];
   primaryLockIntervals: CapitalLockInterval[];
   primarySlippageInputs: SlippageShadowInputSignal[];
@@ -781,8 +788,8 @@ function aggregateTrackSignals(params: {
 
   let primaryResolvedTriggerCount = 0;
   const primaryFilledPnls: number[] = [];
-  const primaryM5Gross: number[] = [];
-  const primaryM15Gross: number[] = [];
+  const primaryM5Net: number[] = [];
+  const primaryM15Net: number[] = [];
   const shadow800ResolvedFilledPnls: number[] = [];
   const primaryLockIntervals: CapitalLockInterval[] = [];
   const primarySlippageInputs: SlippageShadowInputSignal[] = [];
@@ -909,8 +916,8 @@ function aggregateTrackSignals(params: {
 
           if (isResolved && pnl !== null) {
             primaryFilledPnls.push(pnl);
-            if (r.markout_5s_gross !== null) primaryM5Gross.push(Number(r.markout_5s_gross));
-            if (r.markout_15s_gross !== null) primaryM15Gross.push(Number(r.markout_15s_gross));
+            if (r.markout_5s_net !== null) primaryM5Net.push(Number(r.markout_5s_net));
+            if (r.markout_15s_net !== null) primaryM15Net.push(Number(r.markout_15s_net));
           }
         } else if (track === 'SHADOW_LAT_800MS' && isResolved && pnl !== null) {
           // P1b: Exclude unsettled SHADOW_LAT_800MS fills from P5 shadow800msEv numerator & denominator
@@ -1060,8 +1067,8 @@ function aggregateTrackSignals(params: {
     signalsByTrack,
     primaryResolvedTriggerCount,
     primaryFilledPnls,
-    primaryM5Gross,
-    primaryM15Gross,
+    primaryM5Net,
+    primaryM15Net,
     shadow800ResolvedFilledPnls,
     primaryLockIntervals,
     primarySlippageInputs,
@@ -1483,7 +1490,7 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
                   ${optCol('post_bump_mid_drift')}, ${optCol('post_bump_ask_shift')},
                   ${optCol('post_bump_spread_change')}, ${optCol('post_bump_depth_change_usd')},
                   markout_5s_mid, markout_5s_gross, markout_5s_net,
-                  markout_15s_mid, markout_15s_gross,
+                  markout_15s_mid, markout_15s_gross, ${optCol('markout_15s_net')},
                   ${optCol('unfilled_markout_5s')}, ${optCol('unfilled_markout_15s')},
                   outcome, pnl_primary, excluded, exclusion_reasons_json, resolved
            FROM trade_signals
@@ -1515,8 +1522,8 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
     });
     const signalsByTrack = cleanAgg.signalsByTrack;
     const primaryFilledPnls = cleanAgg.primaryFilledPnls;
-    const primaryM5Gross = cleanAgg.primaryM5Gross;
-    const primaryM15Gross = cleanAgg.primaryM15Gross;
+    const primaryM5Net = cleanAgg.primaryM5Net;
+    const primaryM15Net = cleanAgg.primaryM15Net;
 
     const capitalOccupancy = computeCapitalOccupancy(cleanAgg.primaryLockIntervals, elapsedDays);
     const slippageShadow = evaluateSlippageShadow(
@@ -1566,8 +1573,13 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
     const SYNC_WINDOW_MS = 14 * 86_400_000;
     const weightedPoints: Array<{ value: number; weight: number }> = [];
     let syncSampleCount = 0;
+    let syncInvalidSampleCount = 0;
 
     if (hasTable('sync_telemetry_1m')) {
+      const cols1m = getColumns('sync_telemetry_1m');
+      const invalidCol = cols1m.has('invalid_sample_count')
+        ? 'invalid_sample_count'
+        : '0 AS invalid_sample_count';
       const maxRow = db
         .prepare(`SELECT MAX(minute_ts_ms) AS max_ts FROM sync_telemetry_1m WHERE minute_ts_ms >= ?`)
         .get(epochStartMs) as { max_ts: number | null } | undefined;
@@ -1575,18 +1587,21 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
         const cutoffMs = Math.max(epochStartMs, Number(maxRow.max_ts) - SYNC_WINDOW_MS);
         const rows1m = db
           .prepare(
-            `SELECT sample_count, sync_p50_ms, sync_p95_ms, sync_p99_ms, sync_max_ms
+            `SELECT sample_count, ${invalidCol}, sync_p50_ms, sync_p95_ms, sync_p99_ms, sync_max_ms
              FROM sync_telemetry_1m
              WHERE minute_ts_ms >= ?`,
           )
           .all(cutoffMs) as Array<{
           sample_count: number;
+          invalid_sample_count: number;
           sync_p50_ms: number;
           sync_p95_ms: number;
           sync_p99_ms: number;
           sync_max_ms: number;
         }>;
         for (const r of rows1m) {
+          const inv = Number(r.invalid_sample_count ?? 0);
+          if (Number.isFinite(inv) && inv > 0) syncInvalidSampleCount += inv;
           const n = Number(r.sample_count);
           if (!Number.isFinite(n) || n <= 0) continue;
           syncSampleCount += n;
@@ -1600,15 +1615,23 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
       }
     }
     if (hasTable('sync_telemetry')) {
+      const colsLeg = getColumns('sync_telemetry');
+      const calCol = colsLeg.has('predict_clock_calibrated')
+        ? 'predict_clock_calibrated'
+        : 'NULL AS predict_clock_calibrated';
       const maxLegacy = db
         .prepare(`SELECT MAX(ts_ms) AS max_ts FROM sync_telemetry WHERE ts_ms >= ?`)
         .get(epochStartMs) as { max_ts: number | null } | undefined;
       if (maxLegacy && maxLegacy.max_ts !== null) {
         const cutoffMs = Math.max(epochStartMs, Number(maxLegacy.max_ts) - SYNC_WINDOW_MS);
         const legacy = db
-          .prepare(`SELECT sync_lag_ms FROM sync_telemetry WHERE ts_ms >= ?`)
-          .all(cutoffMs) as Array<{ sync_lag_ms: number }>;
+          .prepare(`SELECT sync_lag_ms, ${calCol} FROM sync_telemetry WHERE ts_ms >= ?`)
+          .all(cutoffMs) as Array<{ sync_lag_ms: number; predict_clock_calibrated: number | null }>;
         for (const r of legacy) {
+          if (r.predict_clock_calibrated !== null && Number(r.predict_clock_calibrated) === 0) {
+            syncInvalidSampleCount++;
+            continue;
+          }
           const v = Number(r.sync_lag_ms);
           if (Number.isFinite(v)) {
             syncSampleCount++;
@@ -1648,13 +1671,13 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
       replicates,
       STRATEGY_SPEC_V2_1.decisionGates.bootstrapSeed + 101,
     );
-    const m5Boot = bootstrapMean(
-      primaryM5Gross,
+    const m5NetBoot = bootstrapMean(
+      primaryM5Net,
       replicates,
       STRATEGY_SPEC_V2_1.decisionGates.bootstrapSeed + 103,
     );
-    const m15Boot = bootstrapMean(
-      primaryM15Gross,
+    const m15NetBoot = bootstrapMean(
+      primaryM15Net,
       replicates,
       STRATEGY_SPEC_V2_1.decisionGates.bootstrapSeed + 104,
     );
@@ -1670,12 +1693,13 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
       primaryResolvedTriggerCount,
       primaryFilledCount: primaryFilledPnls.length,
       primaryEvBootstrap: primaryEvBoot,
-      m5Count: primaryM5Gross.length,
-      m15Count: primaryM15Gross.length,
-      markout5sGrossBootstrap: m5Boot,
-      markout15sGrossBootstrap: m15Boot,
+      m5Count: primaryM5Net.length,
+      m15Count: primaryM15Net.length,
+      markout5sNetBootstrap: m5NetBoot,
+      markout15sNetBootstrap: m15NetBoot,
       shadow800msEv,
       syncSampleCount,
+      syncInvalidSampleCount,
       syncP95Ms,
     });
     const coreKillById = new Map(coreGates.killSwitches.map((k) => [k.id, k]));
@@ -1697,11 +1721,11 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
     const k2Kill = coreKillById.get('K2_MARKOUT_FAST_KILL')!.triggeredOrPassed;
     const k2Warn =
       !k2Kill &&
-      ((primaryM5Gross.length >= 15 && Number.isFinite(m5Boot.estimate) && m5Boot.estimate < 0) ||
-        (primaryM15Gross.length >= 15 && Number.isFinite(m15Boot.estimate) && m15Boot.estimate < 0));
+      ((primaryM5Net.length >= 15 && Number.isFinite(m5NetBoot.estimate) && m5NetBoot.estimate < 0) ||
+        (primaryM15Net.length >= 15 && Number.isFinite(m15NetBoot.estimate) && m15NetBoot.estimate < 0));
     const k2Status: SemanticStatus = k2Kill
       ? 'kill'
-      : primaryM5Gross.length === 0 && primaryM15Gross.length === 0
+      : primaryM5Net.length === 0 && primaryM15Net.length === 0
         ? 'pending'
         : k2Warn
           ? 'warn'
@@ -1747,15 +1771,39 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
           ? 'warn'
           : 'ok';
 
+    const clockUncalibratedLive = breakerFlags.includes('PREDICT_CLOCK_UNCALIBRATED');
+    const syncClockCalibrated: boolean | null = clockUncalibratedLive
+      ? false
+      : liveRow
+        ? true
+        : syncInvalidSampleCount > 0 && syncSampleCount === 0
+          ? false
+          : syncSampleCount > 0
+            ? true
+            : null;
+    const totalSyncObs = syncSampleCount + syncInvalidSampleCount;
+    const syncUntrustedRatio = totalSyncObs > 0 ? syncInvalidSampleCount / totalSyncObs : 0;
+    const syncWarning: string | null = clockUncalibratedLive
+      ? 'Predict 时钟未校准，同步采样不可信（未计入 K6）'
+      : syncInvalidSampleCount > 0 && syncSampleCount === 0
+        ? `仅有 ${syncInvalidSampleCount} 条未校准不可信同步样本（无有效 K6 样本）`
+        : syncInvalidSampleCount > 0 && syncUntrustedRatio > 0.05
+          ? `不可信同步样本占比偏高 (${(syncUntrustedRatio * 100).toFixed(1)}%, n=${syncInvalidSampleCount})`
+          : null;
+
     const k6Kill = coreKillById.get('K6_SYNC_P95')!.triggeredOrPassed;
-    const k6Warn = !k6Kill && syncP95Ms !== null && syncP95Ms > kCfg.syncP95MaxMs * 0.7;
+    const k6Warn =
+      !k6Kill &&
+      (syncWarning !== null || (syncP95Ms !== null && syncP95Ms > kCfg.syncP95MaxMs * 0.7));
     const k6Status: SemanticStatus = k6Kill
       ? 'kill'
-      : syncP95Ms === null
-        ? 'pending'
-        : k6Warn
-          ? 'warn'
-          : 'ok';
+      : syncWarning !== null
+        ? 'warn'
+        : syncP95Ms === null
+          ? 'pending'
+          : k6Warn
+            ? 'warn'
+            : 'ok';
 
     const killSwitches: DashboardKillSwitch[] = [
       {
@@ -1773,17 +1821,17 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
       },
       {
         id: 'K2_MARKOUT_FAST_KILL',
-        shortName: 'K2 Markout快杀',
-        rule: '80笔成交 5s/15s CI上界 < 0',
+        shortName: 'K2 净Markout快杀',
+        rule: '80笔成交 5s/15s 净markout CI上界 < 0',
         status: k2Status,
         valueText:
-          Number.isFinite(m5Boot.estimate)
-            ? `${(m5Boot.estimate * 100).toFixed(2)}¢`
+          Number.isFinite(m5NetBoot.estimate)
+            ? `${(m5NetBoot.estimate * 100).toFixed(2)}¢`
             : `${primaryFilledPnls.length}/80`,
         thresholdText: 'CI上界 ≥ 0',
         detail:
-          primaryM5Gross.length > 0 || primaryM15Gross.length > 0
-            ? `成交 ${primaryFilledPnls.length}/80 | m5(n=${primaryM5Gross.length}) CI上=${Number.isFinite(m5Boot.ciHigh) ? m5Boot.ciHigh.toFixed(4) : '—'} | m15(n=${primaryM15Gross.length}) CI上=${Number.isFinite(m15Boot.ciHigh) ? m15Boot.ciHigh.toFixed(4) : '—'}`
+          primaryM5Net.length > 0 || primaryM15Net.length > 0
+            ? `成交 ${primaryFilledPnls.length}/80 | m5_net(n=${primaryM5Net.length}) CI上=${Number.isFinite(m5NetBoot.ciHigh) ? m5NetBoot.ciHigh.toFixed(4) : '—'} | m15_net(n=${primaryM15Net.length}) CI上=${Number.isFinite(m15NetBoot.ciHigh) ? m15NetBoot.ciHigh.toFixed(4) : '—'}`
             : `成交 ${primaryFilledPnls.length}/80`,
       },
       {
@@ -1830,9 +1878,13 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
         shortName: 'K6 同步延迟 (14d近似)',
         rule: '近14天1m聚合近似 P95 > 2000ms（全段精确裁决以 npm run evaluate 为准）',
         status: k6Status,
-        valueText: syncP95Ms !== null ? `${syncP95Ms.toFixed(0)}ms` : '—',
+        valueText:
+          syncP95Ms !== null ? `${syncP95Ms.toFixed(0)}ms` : syncWarning !== null ? '未校准' : '—',
         thresholdText: '≤ 2000ms',
-        detail: `近14天近似 n=${syncSampleCount} | P50=${syncP50Ms !== null ? `${syncP50Ms.toFixed(0)}ms` : '—'} | 裁决以 evaluate 为准`,
+        detail:
+          syncWarning !== null
+            ? `⚠️ ${syncWarning} | 有效n=${syncSampleCount} 不可信n=${syncInvalidSampleCount} | 裁决以 evaluate 为准`
+            : `近14天近似 n=${syncSampleCount}${syncInvalidSampleCount > 0 ? ` (不可信=${syncInvalidSampleCount})` : ''} | P50=${syncP50Ms !== null ? `${syncP50Ms.toFixed(0)}ms` : '—'} | 裁决以 evaluate 为准`,
       },
     ];
 
@@ -1840,7 +1892,8 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
       Boolean(liveRow) ||
       calRows.length > 0 ||
       primaryTrack.triggerCount > 0 ||
-      syncSampleCount > 0;
+      syncSampleCount > 0 ||
+      syncInvalidSampleCount > 0;
 
     const verdict: DashboardCalibration['verdict'] = !hasData ? 'NO_DATA' : coreGates.verdict;
 
@@ -1860,7 +1913,8 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
       (f) =>
         f === 'BASIS_DEVIATION_BOUNDARY_WARN' ||
         f === 'COLD_START' ||
-        f === 'PERP_FEED_STALE',
+        f === 'PERP_FEED_STALE' ||
+        f === 'PREDICT_CLOCK_UNCALIBRATED',
     );
     let breakerStatus: SemanticStatus = 'pending';
     let breakerLabel = '无数据';
@@ -1872,9 +1926,11 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
         breakerStatus = 'warn';
         breakerLabel = warnBreakers.includes('COLD_START')
           ? '冷启动保护'
-          : warnBreakers.includes('PERP_FEED_STALE')
-            ? '合约流陈旧'
-            : '基差提示';
+          : warnBreakers.includes('PREDICT_CLOCK_UNCALIBRATED')
+            ? 'Predict时钟未校准'
+            : warnBreakers.includes('PERP_FEED_STALE')
+              ? '合约流陈旧'
+              : '基差提示';
       } else {
         breakerStatus = 'ok';
         breakerLabel = '正常';
@@ -1937,6 +1993,9 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
         syncP95Ms,
         syncP99Ms,
         syncSampleCount,
+        syncInvalidSampleCount,
+        syncClockCalibrated,
+        syncWarning,
         syncStatus: k6Status,
         wsReconnectCount,
         predictWsReconnects,

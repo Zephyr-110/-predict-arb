@@ -347,3 +347,28 @@ export function runDailyWalkForwardFreeze(
   store.saveDailyParams(record);
   return { record, fusion, fit };
 }
+
+/**
+ * Startup daily-params loader: if `targetUtcDay` already has a valid clean-segment `daily_params`
+ * row (`epoch_start_ms >= epochStartMs` and `frozen_at_ms >= epochStartMs`), load and return it
+ * WITHOUT recomputing or overwriting. Otherwise run `runDailyWalkForwardFreeze` to create today's row.
+ */
+export function loadOrFreezeDailyParams(
+  store: StrategyStore,
+  targetUtcDay: string,
+  nowMs: number,
+  options?: { epochStartMs?: number; minRoundsPerValidDay?: number },
+): {
+  record: DailyParamsRecord;
+  fusion: FusionParams;
+  loadedExisting: boolean;
+} {
+  const epochStartMs = options?.epochStartMs ?? EPOCH_START_MS;
+  const existing = store.getDailyParamsForDay(targetUtcDay, { minTsMs: epochStartMs });
+  if (existing) {
+    const { fusion, ...record } = existing;
+    return { record, fusion, loadedExisting: true };
+  }
+  const frozen = runDailyWalkForwardFreeze(store, targetUtcDay, nowMs, options);
+  return { record: frozen.record, fusion: frozen.fusion, loadedExisting: false };
+}

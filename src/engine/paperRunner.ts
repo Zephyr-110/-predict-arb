@@ -2,6 +2,7 @@ import { EPOCH_START_MS } from '../config/epoch.ts';
 import { STRATEGY_SPEC_V2_1 } from '../config/specV21.ts';
 import { BasisEstimator, type BasisCheckpointState } from '../math/basis.ts';
 import {
+  buildSidePendingObservation,
   computeEntryCost0,
   simulateIocFill,
   type DualSideBook,
@@ -63,6 +64,7 @@ interface PendingExecution {
   markout15sDone: boolean;
 }
 
+export const DEFAULT_MAX_BOOK_STALENESS_MS = 3_000;
 const PAPER_BOOK_LOOKBACK_MS = 30_000;
 const DEFAULT_MAX_BOOK_FRAMES = 2_000;
 const DEFAULT_MAX_HISTORY_ASK_LEVELS = 10;
@@ -131,7 +133,7 @@ export class OrderbookHistoryBuffer {
       },
       mUStar: book.mUStar,
       mDStar: book.mDStar,
-      pendingComparison: null,
+      pendingComparison: book.pendingComparison,
     };
   }
 
@@ -167,14 +169,23 @@ export class OrderbookHistoryBuffer {
   }
 
   /**
-   * Reconstruct exact L2 book state as of `targetMs` (latest snapshot with localRecvMs <= targetMs).
-   * Returns `null` if no snapshot <= targetMs exists (zero future leakage!).
+   * Reconstruct exact L2 book state as of `targetMs` (latest snapshot with
+   * `targetMs - maxStalenessMs <= localRecvMs <= targetMs`).
+   * Returns `null` if no snapshot <= targetMs exists (zero future leakage!) OR if the
+   * latest snapshot is strictly older than `maxStalenessMs` (default 3000ms) relative to `targetMs`.
    */
-  public getSnapshotAt(marketId: string, targetMs: number): DualSideBook | null {
+  public getSnapshotAt(
+    marketId: string,
+    targetMs: number,
+    maxStalenessMs: number = DEFAULT_MAX_BOOK_STALENESS_MS,
+  ): DualSideBook | null {
     const series = this.books.get(marketId);
     if (!series || series.frames.length <= series.head) return null;
     const best = this.findSnapshotIndex(series.frames, series.head, targetMs);
-    return best >= series.head ? series.frames[best]! : null;
+    if (best < series.head) return null;
+    const snap = series.frames[best]!;
+    if (targetMs - snap.localRecvMs > maxStalenessMs) return null;
+    return snap;
   }
 
   private findSnapshotIndex(arr: DualSideBook[], startIdx: number, targetMs: number): number {
@@ -409,14 +420,21 @@ export class PaperTradingEngine {
     // Restore recent round locks from SQLite so mid-round restarts never duplicate/overwrite signals
     this.trigger.restoreRoundLocks(this.store.getRecentRoundSignalLocks());
 
-    // Restore volatility & basis state when short-restart gap <= 30s; otherwise full 60m cold start
+    // Restore volatility & basis state when short-restart gap <= 30s AND checkpoint is post-epoch;
+    // otherwise reject and enforce full 60m cold start
     let restored = false;
     let gapSec: number | null = null;
     if (this.enableCheckpointing) {
       const cp = this.store.loadEngineStateCheckpoint(this.symbol);
       if (cp) {
         gapSec = (startupNowMs - cp.savedAtMs) / 1000;
-        if (gapSec >= 0 && gapSec <= this.checkpointMaxGapSec) {
+        if (cp.savedAtMs < epochStartMs) {
+          this.rateLogger.warn(
+            'CHECKPOINT_RESTORE',
+            `[CHECKPOINT] Rejecting pre-epoch checkpoint (savedAtMs=${cp.savedAtMs} < epochStartMs=${epochStartMs}); falling back to full cold start`,
+            startupNowMs,
+          );
+        } else if (gapSec >= 0 && gapSec <= this.checkpointMaxGapSec) {
           try {
             const volState = JSON.parse(cp.volStateJson) as VolatilityCheckpointState;
             const basisState = JSON.parse(cp.basisStateJson) as BasisCheckpointState;
@@ -515,6 +533,7 @@ export class PaperTradingEngine {
     }
     if (breakers?.perpSpotTripped) breakerFlags.push('PERP_SPOT_SPREAD_BREAKER');
     if (perpStale) breakerFlags.push('PERP_FEED_STALE');
+    if (this.predictClockOffsetMs === null) breakerFlags.push('PREDICT_CLOCK_UNCALIBRATED');
     if (vol.coldStart) breakerFlags.push('COLD_START');
 
     const remainingSec = round ? Math.max(0, (round.endsAtMs - nowMs) / 1000) : null;
@@ -663,10 +682,11 @@ export class PaperTradingEngine {
   }
 
   /**
-   * Compute P0-2 compliant sync metrics:
+   * Compute sync telemetry metrics:
    * - `crossFeedSkewMs` is recorded for observability ONLY (never enters `syncLagMs`).
-   * - `predictTransitLagMs` enters `syncLagMs` ONLY when server clock offset is calibrated;
-   *   otherwise persisted for logging only.
+   * - When `predictClockOffsetMs` is null (uncalibrated), NEVER silently degrade to
+   *   `binanceTickAgeMs`: mark `syncSampleValid = false` and `syncLagMs = null` so K6
+   *   does not accept untrusted samples.
    */
   public computeSyncMetrics(
     nowMs: number,
@@ -676,8 +696,9 @@ export class PaperTradingEngine {
     predictBookAgeMs: number;
     predictTransitLagMs: number | null;
     predictClockCalibrated: boolean;
+    syncSampleValid: boolean;
     crossFeedSkewMs: number;
-    syncLagMs: number;
+    syncLagMs: number | null;
   } {
     const binanceTickAgeMs =
       this.lastSpotRecvMs !== null ? Math.max(0, nowMs - this.lastSpotRecvMs) : 0;
@@ -689,10 +710,23 @@ export class PaperTradingEngine {
     const rawPredictTransitLagMs = hasValidBookTs
       ? Math.max(0, book.localRecvMs - book.updateTimestampMs)
       : null;
-    const predictClockCalibrated = hasValidBookTs && this.predictClockOffsetMs !== null;
+    const clockCalibrated = this.predictClockOffsetMs !== null;
+    const predictClockCalibrated = hasValidBookTs && clockCalibrated;
     const calibratedPredictTransitLagMs = predictClockCalibrated
       ? Math.max(0, book.localRecvMs + this.predictClockOffsetMs! - book.updateTimestampMs)
       : null;
+
+    if (!clockCalibrated) {
+      return {
+        binanceTickAgeMs,
+        predictBookAgeMs,
+        predictTransitLagMs: rawPredictTransitLagMs,
+        predictClockCalibrated: false,
+        syncSampleValid: false,
+        crossFeedSkewMs,
+        syncLagMs: null,
+      };
+    }
 
     const syncLagMs =
       calibratedPredictTransitLagMs !== null
@@ -702,8 +736,9 @@ export class PaperTradingEngine {
     return {
       binanceTickAgeMs,
       predictBookAgeMs,
-      predictTransitLagMs: calibratedPredictTransitLagMs ?? rawPredictTransitLagMs,
+      predictTransitLagMs: calibratedPredictTransitLagMs,
       predictClockCalibrated,
+      syncSampleValid: predictClockCalibrated,
       crossFeedSkewMs,
       syncLagMs,
     };
@@ -796,9 +831,11 @@ export class PaperTradingEngine {
       predictBookAgeMs: sync.predictBookAgeMs,
       predictTransitLagMs: sync.predictTransitLagMs,
       predictClockCalibrated: sync.predictClockCalibrated,
+      syncSampleValid: sync.syncSampleValid,
       crossFeedSkewMs: sync.crossFeedSkewMs,
       syncLagMs: sync.syncLagMs,
     });
+    const effectiveSyncLagForTrigger = sync.syncLagMs ?? sync.binanceTickAgeMs;
 
     const prob = computeFullProbabilities({
       st,
@@ -838,6 +875,7 @@ export class PaperTradingEngine {
         }
         if (breakers.perpSpotTripped) breakerFlags.push('PERP_SPOT_SPREAD_BREAKER');
         if (perpStale) breakerFlags.push('PERP_FEED_STALE');
+        if (this.predictClockOffsetMs === null) breakerFlags.push('PREDICT_CLOCK_UNCALIBRATED');
         if (vol.coldStart) breakerFlags.push('COLD_START');
 
         this.store.insertCalibrationSnapshot({
@@ -893,7 +931,7 @@ export class PaperTradingEngine {
           pFinalDn: prob.pFinalDn,
           netEdgeUp,
           netEdgeDn,
-          syncLagMs: sync.syncLagMs,
+          syncLagMs: effectiveSyncLagForTrigger,
           predictBookAgeMs: sync.predictBookAgeMs,
           binanceTickAgeMs: sync.binanceTickAgeMs,
           breakerFlags,
@@ -915,7 +953,7 @@ export class PaperTradingEngine {
       tradingOpen: round.tradingOpen,
       feeRate,
       bumpDelayMs: round.delayMs ?? 0,
-      syncLagMs: sync.syncLagMs,
+      syncLagMs: effectiveSyncLagForTrigger,
       activeSyncGateMs: this.activeSyncGateMs,
       sigmaEff: vol.sigmaEff,
       spotRet10s: this.volatility.getRecentLogReturn(10),
@@ -1055,6 +1093,11 @@ export class PaperTradingEngine {
               ? fillAskDepthUsd - p.bumpAskDepthUsd
               : null;
 
+          const fillPendingObs = buildSidePendingObservation(
+            p.signal.side,
+            bookAtFill.pendingComparison,
+          );
+
           this.store.updateTradeFill({
             signalId: p.signal.signalId,
             fillAtMs: p.fillTargetMs,
@@ -1065,6 +1108,7 @@ export class PaperTradingEngine {
             costFillByLevel: fillRes.costFillByLevel,
             fillSkipReason: null,
             fillL2AsksJson: JSON.stringify(asks.slice(0, 5)),
+            fillPendingComparisonJson: fillPendingObs ? JSON.stringify(fillPendingObs) : null,
             fillSpotPrice,
             fillMid,
             fillAsk,

@@ -326,7 +326,7 @@ describe('Offline Slippage Shadow & Fill Spot Price Regression Suite', () => {
     const store = new StrategyStore(dbPath);
     try {
       const engine = new PaperTradingEngine(store);
-      const tStart = Date.UTC(2026, 11, 14, 9, 0, 0);
+      const tStart = EPOCH_START_MS + 3_600_000;
       // Warm up 60+ minutes of spot bars
       for (let s = -3660; s <= 150; s++) {
         const px = s === 150 ? 100_018 : 100_000 + (s % 2 === 0 ? 5 : -5);

@@ -35,10 +35,32 @@ export interface PendingSettlementComparison {
   pendingBidLevels: number;
   pendingAtBestAskAmount: number;
   pendingAtBestBidAmount: number;
+  rawBestAskPrice: number | null;
+  afterDeductBestAskPrice: number | null;
+  rawBestBidPrice: number | null;
+  afterDeductBestBidPrice: number | null;
   rawBestAskShares: number;
   afterDeductBestAskShares: number;
   rawBestBidShares: number;
   afterDeductBestBidShares: number;
+}
+
+export interface SidePendingComparisonObservation {
+  deducted: boolean;
+  side: Side;
+  pendingAskLevels: number;
+  pendingBidLevels: number;
+  preDeductBestAsk: number | null;
+  postDeductBestAsk: number | null;
+  bestAskPriceDelta: number | null;
+  preDeductBestAskShares: number;
+  postDeductBestAskShares: number;
+  pendingAtBestAskShares: number;
+  preDeductTopAskDepthUsd: number;
+  postDeductTopAskDepthUsd: number;
+  topAskDepthDeltaUsd: number;
+  topLevelWiped: boolean;
+  raw: PendingSettlementComparison;
 }
 
 export interface SideBookMetrics {
@@ -224,6 +246,10 @@ export function normalizeYesOrderbook(
       pendingBidLevels: pendingBids.length,
       pendingAtBestAskAmount: pendingAtBestAsk,
       pendingAtBestBidAmount: pendingAtBestBid,
+      rawBestAskPrice: bestAskP,
+      afterDeductBestAskPrice: deductedAsks[0]?.[0] ?? null,
+      rawBestBidPrice: bestBidP,
+      afterDeductBestBidPrice: deductedBids[0]?.[0] ?? null,
       rawBestAskShares: rawUpAsks[0]?.[1] ?? 0,
       afterDeductBestAskShares:
         bestAskP !== null
@@ -272,6 +298,63 @@ export function normalizeYesOrderbook(
     mUStar,
     mDStar,
     pendingComparison,
+  };
+}
+
+/**
+ * Build a side-aligned pre/post-deduction pending-settlement observation for `trade_signals`
+ * persistence at trigger/fill time (Plan B observability: quantifies contamination rate without
+ * changing `DEDUCT_PENDING_SETTLEMENTS` default).
+ */
+export function buildSidePendingObservation(
+  side: Side,
+  pc: PendingSettlementComparison | null,
+): SidePendingComparisonObservation | null {
+  if (!pc) return null;
+  const preDeductBestAsk =
+    side === 'UP'
+      ? pc.rawBestAskPrice
+      : pc.rawBestBidPrice !== null
+        ? roundPrice(1 - pc.rawBestBidPrice)
+        : null;
+  const postDeductBestAsk =
+    side === 'UP'
+      ? pc.afterDeductBestAskPrice
+      : pc.afterDeductBestBidPrice !== null
+        ? roundPrice(1 - pc.afterDeductBestBidPrice)
+        : null;
+  const preDeductBestAskShares = side === 'UP' ? pc.rawBestAskShares : pc.rawBestBidShares;
+  const postDeductBestAskShares =
+    side === 'UP' ? pc.afterDeductBestAskShares : pc.afterDeductBestBidShares;
+  const pendingAtBestAskShares =
+    side === 'UP' ? pc.pendingAtBestAskAmount : pc.pendingAtBestBidAmount;
+
+  const preDeductTopAskDepthUsd =
+    preDeductBestAsk !== null ? preDeductBestAsk * preDeductBestAskShares : 0;
+  const postDeductTopAskDepthUsd =
+    preDeductBestAsk !== null ? preDeductBestAsk * postDeductBestAskShares : 0;
+  const topAskDepthDeltaUsd = postDeductTopAskDepthUsd - preDeductTopAskDepthUsd;
+  const bestAskPriceDelta =
+    preDeductBestAsk !== null && postDeductBestAsk !== null
+      ? roundPrice(postDeductBestAsk - preDeductBestAsk)
+      : null;
+
+  return {
+    deducted: pc.deducted,
+    side,
+    pendingAskLevels: pc.pendingAskLevels,
+    pendingBidLevels: pc.pendingBidLevels,
+    preDeductBestAsk,
+    postDeductBestAsk,
+    bestAskPriceDelta,
+    preDeductBestAskShares,
+    postDeductBestAskShares,
+    pendingAtBestAskShares,
+    preDeductTopAskDepthUsd,
+    postDeductTopAskDepthUsd,
+    topAskDepthDeltaUsd,
+    topLevelWiped: preDeductBestAskShares > 0 && postDeductBestAskShares <= 1e-9,
+    raw: pc,
   };
 }
 

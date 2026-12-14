@@ -130,6 +130,7 @@ export interface TradeSignalRecord {
   netEdge: number;
   deltaLogit: number;
   syncLagMs: number;
+  t0PendingComparisonJson?: string | null;
 }
 
 export interface FillUpdate {
@@ -142,6 +143,7 @@ export interface FillUpdate {
   costFillByLevel: number | null;
   fillSkipReason?: string | null;
   fillL2AsksJson?: string | null;
+  fillPendingComparisonJson?: string | null;
   fillSpotPrice?: number | null;
   fillMid?: number | null;
   fillAsk?: number | null;
@@ -310,14 +312,16 @@ export interface SyncTelemetrySample {
   predictBookAgeMs: number;
   predictTransitLagMs?: number | null;
   predictClockCalibrated?: boolean;
+  syncSampleValid?: boolean;
   crossFeedSkewMs: number;
-  syncLagMs: number;
+  syncLagMs: number | null;
 }
 
 interface MinuteSyncBucket {
   minuteTsMs: number;
   utcDay: string;
   syncLags: number[];
+  invalidCount: number;
   binanceAges: number[];
   predictTransits: number[];
   crossSkews: number[];
@@ -543,10 +547,12 @@ export class StrategyStore {
         net_edge REAL NOT NULL,
         delta_logit REAL NOT NULL,
         sync_lag_ms REAL NOT NULL,
+        t0_pending_comparison_json TEXT,
         fill_at_ms INTEGER,
         fill_fraction REAL,
         filled_shares REAL,
         fill_skip_reason TEXT,
+        fill_pending_comparison_json TEXT,
         fill_spot_price REAL,
         vwap_fill REAL,
         cost_fill REAL,
@@ -584,6 +590,7 @@ export class StrategyStore {
         minute_ts_ms INTEGER PRIMARY KEY,
         utc_day TEXT NOT NULL,
         sample_count INTEGER NOT NULL,
+        invalid_sample_count INTEGER NOT NULL DEFAULT 0,
         sync_p50_ms REAL NOT NULL,
         sync_p95_ms REAL NOT NULL,
         sync_p99_ms REAL NOT NULL,
@@ -718,10 +725,15 @@ export class StrategyStore {
       ['post_bump_depth_change_usd', 'REAL'],
       ['unfilled_markout_5s', 'REAL'],
       ['unfilled_markout_15s', 'REAL'],
+      ['t0_pending_comparison_json', 'TEXT'],
+      ['fill_pending_comparison_json', 'TEXT'],
     ]);
     ensureColumns('sync_telemetry', [
       ['predict_transit_lag_ms', 'REAL'],
       ['predict_clock_calibrated', 'INTEGER'],
+    ]);
+    ensureColumns('sync_telemetry_1m', [
+      ['invalid_sample_count', 'INTEGER NOT NULL DEFAULT 0'],
     ]);
     ensureColumns('daily_params', [['epoch_start_ms', 'INTEGER']]);
   }
@@ -778,14 +790,16 @@ export class StrategyStore {
         spot_ret_10s, spot_ret_30s, edge_threshold, latency_ms, bump_delay_ms,
         t0_ms, remaining_sec, side, q_shares,
         t0_bid, t0_ask, t0_mid, t0_m_star, t0_spread, t0_depth_usd,
-        t0_vwap_ask, t0_cost0, p_final, net_edge, delta_logit, sync_lag_ms
+        t0_vwap_ask, t0_cost0, p_final, net_edge, delta_logit, sync_lag_ms,
+        t0_pending_comparison_json
       ) VALUES (
         ?, ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?,
         ?, ?, ?, ?, ?,
         ?, ?, ?, ?,
         ?, ?, ?, ?, ?, ?,
-        ?, ?, ?, ?, ?, ?
+        ?, ?, ?, ?, ?, ?,
+        ?
       )
     `);
 
@@ -793,7 +807,7 @@ export class StrategyStore {
       UPDATE trade_signals
       SET fill_at_ms = ?, fill_fraction = ?, filled_shares = ?, fill_skip_reason = ?,
           vwap_fill = ?, cost_fill = ?, cost_fill_by_level = ?,
-          fill_l2_asks_json = ?, fill_spot_price = ?, fill_mid = ?, fill_ask = ?, fill_spread = ?, fill_ask_depth_usd = ?,
+          fill_l2_asks_json = ?, fill_pending_comparison_json = ?, fill_spot_price = ?, fill_mid = ?, fill_ask = ?, fill_spread = ?, fill_ask_depth_usd = ?,
           post_bump_mid_drift = ?, post_bump_ask_shift = ?, post_bump_spread_change = ?, post_bump_depth_change_usd = ?
       WHERE signal_id = ?
     `);
@@ -818,10 +832,10 @@ export class StrategyStore {
 
     this.stmtUpsertSync1m = this.db.prepare(`
       INSERT OR REPLACE INTO sync_telemetry_1m (
-        minute_ts_ms, utc_day, sample_count,
+        minute_ts_ms, utc_day, sample_count, invalid_sample_count,
         sync_p50_ms, sync_p95_ms, sync_p99_ms, sync_max_ms,
         binance_age_p95_ms, predict_transit_p95_ms, cross_skew_p95_ms, samples_ms_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
     this.stmtUpsertLiveState = this.db.prepare(`
@@ -1221,6 +1235,7 @@ export class StrategyStore {
       sig.netEdge,
       sig.deltaLogit,
       sig.syncLagMs,
+      sig.t0PendingComparisonJson ?? null,
     );
     const inserted = Number(res.changes) > 0;
     if (inserted) {
@@ -1282,7 +1297,10 @@ export class StrategyStore {
     );
   }
 
-  public loadEngineStateCheckpoint(symbol?: string): EngineStateCheckpointRecord | null {
+  public loadEngineStateCheckpoint(
+    symbol?: string,
+    minSavedAtMs?: number,
+  ): EngineStateCheckpointRecord | null {
     const row = this.stmtLoadCheckpoint.get() as
       | {
           saved_at_ms: number;
@@ -1294,8 +1312,10 @@ export class StrategyStore {
     if (!row) return null;
     const savedSymbol = String(row.symbol);
     if (symbol && savedSymbol !== symbol) return null;
+    const savedAtMs = Number(row.saved_at_ms);
+    if (minSavedAtMs !== undefined && savedAtMs < minSavedAtMs) return null;
     return {
-      savedAtMs: Number(row.saved_at_ms),
+      savedAtMs,
       symbol: savedSymbol,
       volStateJson: String(row.vol_state_json),
       basisStateJson: String(row.basis_state_json),
@@ -1312,6 +1332,7 @@ export class StrategyStore {
       fill.costFill,
       fill.costFillByLevel,
       fill.fillL2AsksJson ?? null,
+      fill.fillPendingComparisonJson ?? null,
       fill.fillSpotPrice ?? null,
       fill.fillMid ?? null,
       fill.fillAsk ?? null,
@@ -1349,6 +1370,8 @@ export class StrategyStore {
 
   /**
    * Buffer sync telemetry in memory and write 1 aggregated row per minute to `sync_telemetry_1m`.
+   * Invalid/untrusted samples (e.g. uncalibrated Predict clock or null syncLagMs) are counted in
+   * `invalid_sample_count` and NEVER mixed into valid K6 `syncLags` / `sample_count`.
    */
   public recordSyncTelemetry(sample: SyncTelemetrySample): void {
     const minuteTsMs = Math.floor(sample.tsMs / 60_000) * 60_000;
@@ -1360,12 +1383,24 @@ export class StrategyStore {
         minuteTsMs,
         utcDay: sample.utcDay,
         syncLags: [],
+        invalidCount: 0,
         binanceAges: [],
         predictTransits: [],
         crossSkews: [],
       };
     }
-    this.pendingSyncBucket.syncLags.push(Math.round(sample.syncLagMs));
+    const isValid =
+      sample.syncSampleValid !== undefined
+        ? sample.syncSampleValid && sample.syncLagMs !== null && Number.isFinite(sample.syncLagMs)
+        : sample.predictClockCalibrated === false
+          ? false
+          : sample.syncLagMs !== null && Number.isFinite(sample.syncLagMs);
+
+    if (isValid) {
+      this.pendingSyncBucket.syncLags.push(Math.round(sample.syncLagMs!));
+    } else {
+      this.pendingSyncBucket.invalidCount++;
+    }
     this.pendingSyncBucket.binanceAges.push(Math.round(sample.binanceTickAgeMs));
     this.pendingSyncBucket.crossSkews.push(Math.round(sample.crossFeedSkewMs));
     if (sample.predictTransitLagMs !== undefined && sample.predictTransitLagMs !== null) {
@@ -1375,21 +1410,23 @@ export class StrategyStore {
 
   public flushSyncTelemetry(): void {
     const b = this.pendingSyncBucket;
-    if (!b || b.syncLags.length === 0) return;
+    if (!b || (b.syncLags.length === 0 && b.invalidCount === 0)) return;
     this.pendingSyncBucket = null;
 
-    const p50 = quantile(b.syncLags, 0.5);
-    const p95 = quantile(b.syncLags, 0.95);
-    const p99 = quantile(b.syncLags, 0.99);
-    const maxLag = Math.max(...b.syncLags);
-    const binP95 = quantile(b.binanceAges, 0.95);
+    const hasValid = b.syncLags.length > 0;
+    const p50 = hasValid ? quantile(b.syncLags, 0.5) : 0;
+    const p95 = hasValid ? quantile(b.syncLags, 0.95) : 0;
+    const p99 = hasValid ? quantile(b.syncLags, 0.99) : 0;
+    const maxLag = hasValid ? Math.max(...b.syncLags) : 0;
+    const binP95 = b.binanceAges.length > 0 ? quantile(b.binanceAges, 0.95) : 0;
     const predP95 = b.predictTransits.length > 0 ? quantile(b.predictTransits, 0.95) : null;
-    const skewP95 = quantile(b.crossSkews, 0.95);
+    const skewP95 = b.crossSkews.length > 0 ? quantile(b.crossSkews, 0.95) : 0;
 
     this.stmtUpsertSync1m.run(
       b.minuteTsMs,
       b.utcDay,
       b.syncLags.length,
+      b.invalidCount,
       p50,
       p95,
       p99,
@@ -1483,6 +1520,73 @@ export class StrategyStore {
     return Number(res.changes ?? 0);
   }
 
+  private parseDailyParamsRow(
+    row: Record<string, unknown>,
+  ): DailyParamsRecord & { fusion: FusionParams } {
+    const rec: DailyParamsRecord = {
+      utcDay: String(row.utc_day),
+      frozenAtMs: Number(row.frozen_at_ms),
+      alpha: Number(row.alpha),
+      gamma: Number(row.gamma),
+      gammaSe: row.gamma_se === null ? null : Number(row.gamma_se),
+      gammaProbGt010: row.gamma_prob_gt_010 === null ? null : Number(row.gamma_prob_gt_010),
+      flatNearAlpha: Number(row.flat_near_alpha),
+      flatNearBeta: Number(row.flat_near_beta),
+      flatFarAlpha: Number(row.flat_far_alpha),
+      flatFarBeta: Number(row.flat_far_beta),
+      syncGateMs: Number(row.sync_gate_ms),
+      syncGateFrozen: Number(row.sync_gate_frozen) === 1,
+      momentumFirewallEnabled: Number(row.momentum_firewall_enabled) === 1,
+      momentumTaggedN: Number(row.momentum_tagged_n),
+      momentumDiffUsd: row.momentum_diff_usd === null ? null : Number(row.momentum_diff_usd),
+      trainRounds: Number(row.train_rounds),
+      epochStartMs:
+        row.epoch_start_ms === null || row.epoch_start_ms === undefined
+          ? null
+          : Number(row.epoch_start_ms),
+    };
+    return {
+      ...rec,
+      fusion: {
+        alpha: rec.alpha,
+        gamma: rec.gamma,
+        flatState: {
+          near: { alpha: rec.flatNearAlpha, beta: rec.flatNearBeta },
+          far: { alpha: rec.flatFarAlpha, beta: rec.flatFarBeta },
+        },
+      },
+    };
+  }
+
+  /**
+   * Retrieve the frozen `daily_params` row for an exact `utcDay`, enforcing clean-epoch
+   * validity (`epoch_start_ms >= minTsMs` AND `frozen_at_ms >= minTsMs`) when `filter.minTsMs`
+   * is supplied. Used on startup so restarts load today's valid clean row instead of overwriting it.
+   */
+  public getDailyParamsForDay(
+    utcDay: string,
+    filter?: TimestampRangeFilter,
+  ): (DailyParamsRecord & { fusion: FusionParams }) | null {
+    const clauses: string[] = ['utc_day = ?'];
+    const params: Array<string | number> = [utcDay];
+    if (filter?.minTsMs !== undefined) {
+      clauses.push('frozen_at_ms >= ?');
+      params.push(filter.minTsMs);
+      clauses.push('epoch_start_ms IS NOT NULL');
+      clauses.push('epoch_start_ms >= ?');
+      params.push(filter.minTsMs);
+    }
+    if (filter?.maxTsMsExclusive !== undefined) {
+      clauses.push('frozen_at_ms < ?');
+      params.push(filter.maxTsMsExclusive);
+    }
+    const row = this.db
+      .prepare(`SELECT * FROM daily_params WHERE ${clauses.join(' AND ')} LIMIT 1`)
+      .get(...params) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return this.parseDailyParamsRow(row);
+  }
+
   /**
    * Retrieve latest frozen daily params strictly prior to `beforeUtcDay` when supplied (P2-2).
    * When `filter.minTsMs` is supplied, ONLY returns rows explicitly fitted under a clean epoch
@@ -1517,39 +1621,7 @@ export class StrategyStore {
     const row = this.db.prepare(sql).get(...params) as Record<string, unknown> | undefined;
 
     if (!row) return null;
-    const rec: DailyParamsRecord = {
-      utcDay: String(row.utc_day),
-      frozenAtMs: Number(row.frozen_at_ms),
-      alpha: Number(row.alpha),
-      gamma: Number(row.gamma),
-      gammaSe: row.gamma_se === null ? null : Number(row.gamma_se),
-      gammaProbGt010: row.gamma_prob_gt_010 === null ? null : Number(row.gamma_prob_gt_010),
-      flatNearAlpha: Number(row.flat_near_alpha),
-      flatNearBeta: Number(row.flat_near_beta),
-      flatFarAlpha: Number(row.flat_far_alpha),
-      flatFarBeta: Number(row.flat_far_beta),
-      syncGateMs: Number(row.sync_gate_ms),
-      syncGateFrozen: Number(row.sync_gate_frozen) === 1,
-      momentumFirewallEnabled: Number(row.momentum_firewall_enabled) === 1,
-      momentumTaggedN: Number(row.momentum_tagged_n),
-      momentumDiffUsd: row.momentum_diff_usd === null ? null : Number(row.momentum_diff_usd),
-      trainRounds: Number(row.train_rounds),
-      epochStartMs:
-        row.epoch_start_ms === null || row.epoch_start_ms === undefined
-          ? null
-          : Number(row.epoch_start_ms),
-    };
-    return {
-      ...rec,
-      fusion: {
-        alpha: rec.alpha,
-        gamma: rec.gamma,
-        flatState: {
-          near: { alpha: rec.flatNearAlpha, beta: rec.flatNearBeta },
-          far: { alpha: rec.flatFarAlpha, beta: rec.flatFarBeta },
-        },
-      },
-    };
+    return this.parseDailyParamsRow(row);
   }
 
   public getResolvedCalibrationRows(
@@ -1693,8 +1765,8 @@ export class StrategyStore {
       for (let i = 0; i < parsed.length; i++) out.push(parsed[i]!);
     }
 
-    // 2. Legacy per-second rows if opening an older v2.1 DB
-    const clausesLegacy: string[] = [];
+    // 2. Legacy per-second rows if opening an older v2.1 DB (exclude explicitly uncalibrated rows)
+    const clausesLegacy: string[] = ['(predict_clock_calibrated IS NULL OR predict_clock_calibrated != 0)'];
     const paramsLegacy: Array<string | number> = [];
     if (beforeUtcDay) {
       clausesLegacy.push('utc_day < ?');
@@ -1708,16 +1780,59 @@ export class StrategyStore {
       clausesLegacy.push('ts_ms < ?');
       paramsLegacy.push(filter.maxTsMsExclusive);
     }
-    const sqlLegacy =
-      clausesLegacy.length > 0
-        ? `SELECT sync_lag_ms FROM sync_telemetry WHERE ${clausesLegacy.join(' AND ')}`
-        : `SELECT sync_lag_ms FROM sync_telemetry`;
+    const sqlLegacy = `SELECT sync_lag_ms FROM sync_telemetry WHERE ${clausesLegacy.join(' AND ')}`;
     const legacyRows = this.db.prepare(sqlLegacy).all(...paramsLegacy) as Array<{
       sync_lag_ms: number;
     }>;
     for (const r of legacyRows) out.push(Number(r.sync_lag_ms));
 
     return out;
+  }
+
+  public getInvalidSyncSampleCount(beforeUtcDay?: string, filter?: TimestampRangeFilter): number {
+    this.flushSyncTelemetry();
+    let total = 0;
+
+    const clauses1m: string[] = [];
+    const params1m: Array<string | number> = [];
+    if (beforeUtcDay) {
+      clauses1m.push('utc_day < ?');
+      params1m.push(beforeUtcDay);
+    }
+    if (filter?.minTsMs !== undefined) {
+      clauses1m.push('minute_ts_ms >= ?');
+      params1m.push(filter.minTsMs);
+    }
+    if (filter?.maxTsMsExclusive !== undefined) {
+      clauses1m.push('minute_ts_ms < ?');
+      params1m.push(filter.maxTsMsExclusive);
+    }
+    const sql1m =
+      clauses1m.length > 0
+        ? `SELECT COALESCE(SUM(invalid_sample_count), 0) AS c FROM sync_telemetry_1m WHERE ${clauses1m.join(' AND ')}`
+        : `SELECT COALESCE(SUM(invalid_sample_count), 0) AS c FROM sync_telemetry_1m`;
+    const r1m = this.db.prepare(sql1m).get(...params1m) as { c: number } | undefined;
+    total += Number(r1m?.c ?? 0);
+
+    const clausesLegacy: string[] = ['predict_clock_calibrated = 0'];
+    const paramsLegacy: Array<string | number> = [];
+    if (beforeUtcDay) {
+      clausesLegacy.push('utc_day < ?');
+      paramsLegacy.push(beforeUtcDay);
+    }
+    if (filter?.minTsMs !== undefined) {
+      clausesLegacy.push('ts_ms >= ?');
+      paramsLegacy.push(filter.minTsMs);
+    }
+    if (filter?.maxTsMsExclusive !== undefined) {
+      clausesLegacy.push('ts_ms < ?');
+      paramsLegacy.push(filter.maxTsMsExclusive);
+    }
+    const sqlLegacy = `SELECT COUNT(*) AS c FROM sync_telemetry WHERE ${clausesLegacy.join(' AND ')}`;
+    const rLeg = this.db.prepare(sqlLegacy).get(...paramsLegacy) as { c: number } | undefined;
+    total += Number(rLeg?.c ?? 0);
+
+    return total;
   }
 
   public getObservedUtcDays(filter?: TimestampRangeFilter): string[] {
