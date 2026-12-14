@@ -2,7 +2,11 @@ import { runDailyWalkForwardFreeze } from '../analytics/walkForward.ts';
 import { loadDotEnv } from '../config/envLoader.ts';
 import { computeSpecHash, loadRuntimeConfig, STRATEGY_SPEC_V2_1 } from '../config/specV21.ts';
 import { PaperTradingEngine, type ActiveRoundContext } from '../engine/paperRunner.ts';
-import { pollUnsettledRounds, recoverUnsettledRounds } from '../engine/settlementRecovery.ts';
+import {
+  expireUnsettledRounds,
+  pollUnsettledRounds,
+  recoverUnsettledRounds,
+} from '../engine/settlementRecovery.ts';
 import { BinanceDualFeed, calibrateBinanceClock } from '../feeds/binanceWs.ts';
 import {
   PredictRoundBoundaryOracleFeed,
@@ -145,10 +149,12 @@ async function main(): Promise<void> {
   predictWs.on('reconnected', ({ marketIds }) => {
     console.warn(`[PREDICT-WS] Reconnected -> clearing cache & REST-aligning ${marketIds.join(',')}`);
     for (const mid of marketIds) {
+      const round = currentRound;
       engine.bookBuffer.clearMarket(mid);
       void rest
         .getOrderbook(mid)
         .then((raw) => {
+          if (currentRound !== round) return;
           const book = normalizeYesOrderbook(raw, {
             deductPendingSettlements: cfg.deductPendingSettlements,
           });
@@ -281,7 +287,7 @@ async function main(): Promise<void> {
     );
   };
 
-  const pollDiscoveryAndSettlement = async (): Promise<void> => {
+  const pollDiscovery = async (): Promise<void> => {
     try {
       const markets = await rest.discoverActive5mMarkets(cfg.targetSymbol, cfg.marketVariant);
       const now = Date.now();
@@ -295,23 +301,35 @@ async function main(): Promise<void> {
     } catch (err) {
       console.error(`[DISCOVERY] ${err instanceof Error ? err.message : String(err)}`);
     }
+  };
 
-    const now = Date.now();
-    await pollUnsettledRounds({
-      store,
-      unresolvedRounds,
-      nowMs: now,
-      fetchMarket: (marketId) => rest.getMarket(marketId),
-      onResolved: (roundId, r, endPrice, _outcome, resolvedAtMs) => {
-        engine.resolveRound(roundId, endPrice, r.s0, resolvedAtMs, r.endsAtMs);
-        boundaryOracle.pushRoundBoundaryPrice(r.marketId, endPrice, r.endsAtMs);
-      },
-    });
+  let settlementPolling = false;
+  const pollSettlement = async (): Promise<void> => {
+    const state = { store, unresolvedRounds, nowMs: Date.now() };
+    if (settlementPolling) {
+      expireUnsettledRounds(state);
+      return;
+    }
+
+    settlementPolling = true;
+    try {
+      await pollUnsettledRounds({
+        ...state,
+        fetchMarket: (marketId) => rest.getMarket(marketId),
+        onResolved: (roundId, r, endPrice, _outcome, resolvedAtMs) => {
+          engine.resolveRound(roundId, endPrice, r.s0, resolvedAtMs, r.endsAtMs);
+          boundaryOracle.pushRoundBoundaryPrice(r.marketId, endPrice, r.endsAtMs);
+        },
+      });
+    } finally {
+      settlementPolling = false;
+    }
   };
 
   binance.connect();
   predictWs.connect();
-  await pollDiscoveryAndSettlement();
+  await pollDiscovery();
+  await pollSettlement();
 
   const tickTimer = setInterval(() => {
     const now = Date.now();
@@ -324,7 +342,7 @@ async function main(): Promise<void> {
   }, STRATEGY_SPEC_V2_1.round.evalIntervalMs);
 
   const pollTimer = setInterval(() => {
-    void pollDiscoveryAndSettlement();
+    void pollDiscovery().then(pollSettlement);
   }, 5000);
 
   const clockTimer = setInterval(() => {
@@ -339,12 +357,21 @@ async function main(): Promise<void> {
     );
   }, 60_000);
 
+  const memoryTimer = setInterval(() => {
+    const { rss, heapUsed } = process.memoryUsage();
+    const { marketCount, frameCount } = engine.bookBuffer.getStats();
+    console.log(
+      `[MEMORY] rssBytes=${rss} heapUsedBytes=${heapUsed} bookMarkets=${marketCount} bookFrames=${frameCount}`,
+    );
+  }, 600_000);
+
   const shutdown = (): void => {
     console.log('\n[PAPER] Shutting down cleanly...');
     clearInterval(tickTimer);
     clearInterval(pollTimer);
     clearInterval(clockTimer);
     clearInterval(statusTimer);
+    clearInterval(memoryTimer);
     binance.close();
     predictWs.close();
     activeOracle.stop();

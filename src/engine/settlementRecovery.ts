@@ -22,6 +22,31 @@ const defaultLogger: SettlementLogger = {
   error: (msg) => console.error(msg),
 };
 
+interface UnsettledRoundState {
+  store: StrategyStore;
+  unresolvedRounds: Map<string, ActiveRoundContext>;
+  nowMs: number;
+  maxAgeMs?: number;
+  logger?: SettlementLogger;
+}
+
+/** Expire the in-memory backlog independently of REST progress. */
+export function expireUnsettledRounds(params: UnsettledRoundState): string[] {
+  const maxAgeMs = params.maxAgeMs ?? UNSETTLED_ROUND_MAX_AGE_MS;
+  const log = params.logger ?? defaultLogger;
+  const expiredRoundIds: string[] = [];
+  for (const [roundId, round] of params.unresolvedRounds) {
+    if (params.nowMs - round.endsAtMs <= maxAgeMs || params.store.isRoundSettled(roundId)) continue;
+    params.store.markRoundSettlementExpired(roundId, params.nowMs);
+    params.unresolvedRounds.delete(roundId);
+    expiredRoundIds.push(roundId);
+    log.warn(
+      `[SETTLE-POLL] Marked expired & skipped (>24h): round=${roundId} market=${round.marketId} ended=${new Date(round.endsAtMs).toISOString()}`,
+    );
+  }
+  return expiredRoundIds;
+}
+
 /**
  * Recover unsettled rounds (`outcome IS NULL`) from SQLite into `unresolvedRounds` on startup.
  *
@@ -86,10 +111,7 @@ export function recoverUnsettledRounds(params: {
  * Poll REST for every round in `unresolvedRounds`, guarding against duplicate settlement
  * and retiring rounds that remain unsettled past `maxAgeMs` (24h).
  */
-export async function pollUnsettledRounds(params: {
-  store: StrategyStore;
-  unresolvedRounds: Map<string, ActiveRoundContext>;
-  nowMs: number;
+export async function pollUnsettledRounds(params: UnsettledRoundState & {
   fetchMarket: (marketId: string) => Promise<Pick<PredictMarketInfo, 'variantData'>>;
   onResolved: (
     roundId: string,
@@ -98,16 +120,15 @@ export async function pollUnsettledRounds(params: {
     outcome: RoundOutcome,
     resolvedAtMs: number,
   ) => void;
-  maxAgeMs?: number;
-  logger?: SettlementLogger;
 }): Promise<{ settledRoundIds: string[]; expiredRoundIds: string[]; skippedSettledIds: string[] }> {
-  const maxAgeMs = params.maxAgeMs ?? UNSETTLED_ROUND_MAX_AGE_MS;
   const log = params.logger ?? defaultLogger;
   const settledRoundIds: string[] = [];
-  const expiredRoundIds: string[] = [];
+  const expiredRoundIds = expireUnsettledRounds(params);
   const skippedSettledIds: string[] = [];
 
   for (const [roundId, r] of [...params.unresolvedRounds.entries()]) {
+    if (params.unresolvedRounds.get(roundId) !== r) continue;
+
     // Guard against duplicate settlement
     if (params.store.isRoundSettled(roundId)) {
       params.unresolvedRounds.delete(roundId);
@@ -115,21 +136,11 @@ export async function pollUnsettledRounds(params: {
       continue;
     }
 
-    // Expire rounds older than 24h past end so stuck markets stop polling forever
-    if (params.nowMs - r.endsAtMs > maxAgeMs) {
-      params.store.markRoundSettlementExpired(roundId, params.nowMs);
-      params.unresolvedRounds.delete(roundId);
-      expiredRoundIds.push(roundId);
-      log.warn(
-        `[SETTLE-POLL] Marked expired & skipped (>24h): round=${roundId} market=${r.marketId} ended=${new Date(r.endsAtMs).toISOString()}`,
-      );
-      continue;
-    }
-
     if (params.nowMs < r.endsAtMs + 2000) continue;
 
     try {
       const updated = await params.fetchMarket(r.marketId);
+      if (params.unresolvedRounds.get(roundId) !== r) continue;
       const endPrice = updated.variantData?.endPrice;
       const outcome = inferOutcomeFromPrices(r.s0, endPrice);
       if (outcome !== null && endPrice !== null && endPrice !== undefined) {

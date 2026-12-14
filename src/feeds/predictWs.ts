@@ -240,6 +240,7 @@ export class PredictWsClient extends EventEmitter<PredictWsEvents> {
       const data = msg.data as Record<string, unknown>;
 
       if (topic.startsWith('predictOrderbook/')) {
+        if (!this.activeTopics.has(topic)) return;
         const marketId = topic.slice('predictOrderbook/'.length);
         const raw = parseOrderbookPayload(marketId, data, localRecvMs);
 
@@ -310,6 +311,9 @@ export class PredictWsClient extends EventEmitter<PredictWsEvents> {
 
   public unsubscribeTopic(topic: string): void {
     if (!this.activeTopics.delete(topic)) return;
+    if (topic.startsWith('predictOrderbook/')) {
+      this.resetMarketVersion(topic.slice('predictOrderbook/'.length));
+    }
     this.sendJson({
       method: 'unsubscribe',
       requestId: this.nextRequestId++,
@@ -329,12 +333,12 @@ export class PredictWsClient extends EventEmitter<PredictWsEvents> {
     this.unsubscribeTopic(`predictTradingStatus/${marketId}`);
     this.unsubscribeTopic(`predictMarketStatus/${marketId}`);
     this.unsubscribeTopic(`predictMarketChanged/${marketId}`);
-    this.lastBookVersion.delete(marketId);
   }
 
   public close(): void {
     this.closedByUser = true;
     this.socketGen++;
+    this.lastBookVersion.clear();
     if (this.watchdogTimer !== null) {
       clearInterval(this.watchdogTimer);
       this.watchdogTimer = null;

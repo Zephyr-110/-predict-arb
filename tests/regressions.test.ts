@@ -337,6 +337,45 @@ describe('P0 + P1 + P2 Pre-Launch Regression Suite', () => {
     client.close();
   });
 
+  it('Predict WS drops late retired-market packets without rebuilding its version cache', () => {
+    const socket = new FakeSocket();
+    const client = new PredictWsClient(
+      { predictWsUrl: 'wss://ws.predict.fun/ws', predictApiKey: 'k' },
+      { wsFactory: () => socket },
+    );
+    const received: string[] = [];
+    client.on('orderbook', ({ marketId }) => received.push(marketId));
+    client.connect();
+    socket.emit('open');
+
+    const sendBook = (marketId: string, version: number) => {
+      socket.emit('message', {
+        data: JSON.stringify({
+          topic: `predictOrderbook/${marketId}`,
+          data: { version, asks: [[0.55, 100]], bids: [[0.53, 100]] },
+        }),
+      });
+    };
+
+    try {
+      for (let i = 0; i < 20; i++) {
+        const id = String(i);
+        client.subscribeMarket(id);
+        sendBook(id, 1);
+        assert.deepEqual(client.getSubscribedMarketIds(), [id]);
+        assert.equal(client['activeTopics'].size, 4);
+        assert.equal(client['lastBookVersion'].size, 1);
+        client.unsubscribeMarket(id);
+        sendBook(id, 2);
+        assert.equal(client['activeTopics'].size, 0);
+        assert.equal(client['lastBookVersion'].size, 0);
+      }
+      assert.deepEqual(received, Array.from({ length: 20 }, (_, i) => String(i)));
+    } finally {
+      client.close();
+    }
+  });
+
   // === P1-4, P1-5, P1-6, P1-7 ===
   it('P1-4/5/6/7: v2.2-prelaunch flat=0.5 alignment, nested speedBump + bump markout, no future book leak & NULL missing fill, pending settlements switch', () => {
     // P1-4: version & default flatPayoutPrimary=0.5

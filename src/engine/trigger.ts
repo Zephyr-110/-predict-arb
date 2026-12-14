@@ -4,6 +4,7 @@ import { computeEntryCost0, type DualSideBook, type Side } from '../math/orderbo
 import type { ProbabilityOutput } from '../math/probability.ts';
 import type { SignalTrack, TradeSignalRecord } from '../storage/store.ts';
 import { toUtcDay } from '../storage/store.ts';
+import { rememberRound } from './recentRounds.ts';
 
 export type OracleMode = 'LIVE_STREAM' | 'BOUNDARY';
 
@@ -97,6 +98,13 @@ export interface TriggerDecision {
   emittedSignals: TradeSignalRecord[];
 }
 
+interface RoundLocks {
+  primary: boolean;
+  shadow1Pct: boolean;
+  shadow3Pct: boolean;
+  excludedReasons: Set<string>;
+}
+
 /**
  * Strategy v2.2-prelaunch Trigger & Exclusion-Shadow Engine:
  * - Remaining window: 90s <= tau <= 210s, evaluated every 1s.
@@ -109,22 +117,11 @@ export class TriggerEngine {
   private readonly cfg = STRATEGY_SPEC_V2_1.trigger;
   private readonly execCfg = STRATEGY_SPEC_V2_1.execution;
 
-  private readonly lockedPrimaryRounds = new Set<string>();
-  private readonly lockedShadow1PctRounds = new Set<string>();
-  private readonly lockedShadow3PctRounds = new Set<string>();
-  private readonly lockedExcludedReasonKeys = new Set<string>();
+  private readonly roundLocks = new Map<string, RoundLocks>();
   private signalSeq = 0;
 
   public resetRoundLocks(roundId: string): void {
-    this.lockedPrimaryRounds.delete(roundId);
-    this.lockedShadow1PctRounds.delete(roundId);
-    this.lockedShadow3PctRounds.delete(roundId);
-    const prefix = `${roundId}:`;
-    for (const key of this.lockedExcludedReasonKeys) {
-      if (key.startsWith(prefix)) {
-        this.lockedExcludedReasonKeys.delete(key);
-      }
-    }
+    this.roundLocks.delete(roundId);
   }
 
   public evaluate(input: TriggerEvalInput): TriggerDecision {
@@ -284,11 +281,16 @@ export class TriggerEngine {
 
     if (canRecordOrder) {
       const passesAllGates = exclusionReasons.length === 0;
+      let locks = this.roundLocks.get(input.roundId);
+      if (!locks) {
+        locks = { primary: false, shadow1Pct: false, shadow3Pct: false, excludedReasons: new Set() };
+        rememberRound(this.roundLocks, input.roundId, locks);
+      }
 
       // 1) Primary track: net_edge >= 2.0%, Δt = 500ms, first-touch lock per round
       if (bestNetEdge >= this.cfg.primaryNetEdgeMin) {
-        if (passesAllGates && !this.lockedPrimaryRounds.has(input.roundId)) {
-          this.lockedPrimaryRounds.add(input.roundId);
+        if (passesAllGates && !locks.primary) {
+          locks.primary = true;
           emittedSignals.push(
             makeSignal({
               track: 'PRIMARY_500MS',
@@ -316,11 +318,11 @@ export class TriggerEngine {
               }),
             );
           }
-        } else if (!passesAllGates && !this.lockedPrimaryRounds.has(input.roundId)) {
+        } else if (!passesAllGates && !locks.primary) {
           // P2-2: Deduplicate SHADOW_EXCLUDED by sorted exclusion reason signature (not whole-round single lock)
-          const reasonKey = `${input.roundId}:${[...exclusionReasons].sort().join('|')}`;
-          if (!this.lockedExcludedReasonKeys.has(reasonKey)) {
-            this.lockedExcludedReasonKeys.add(reasonKey);
+          const reasonKey = [...exclusionReasons].sort().join('|');
+          if (!locks.excludedReasons.has(reasonKey)) {
+            locks.excludedReasons.add(reasonKey);
             emittedSignals.push(
               makeSignal({
                 track: 'SHADOW_EXCLUDED',
@@ -338,9 +340,9 @@ export class TriggerEngine {
       if (
         passesAllGates &&
         bestNetEdge >= this.cfg.shadowNetEdgeThresholds[0] &&
-        !this.lockedShadow1PctRounds.has(input.roundId)
+        !locks.shadow1Pct
       ) {
-        this.lockedShadow1PctRounds.add(input.roundId);
+        locks.shadow1Pct = true;
         emittedSignals.push(
           makeSignal({
             track: 'SHADOW_EDGE_1PCT',
@@ -356,9 +358,9 @@ export class TriggerEngine {
       if (
         passesAllGates &&
         bestNetEdge >= this.cfg.shadowNetEdgeThresholds[1] &&
-        !this.lockedShadow3PctRounds.has(input.roundId)
+        !locks.shadow3Pct
       ) {
-        this.lockedShadow3PctRounds.add(input.roundId);
+        locks.shadow3Pct = true;
         emittedSignals.push(
           makeSignal({
             track: 'SHADOW_EDGE_3PCT',

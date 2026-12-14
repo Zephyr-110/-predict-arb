@@ -766,7 +766,7 @@ export class StrategyStore {
   /**
    * Async non-blocking serialized JSONL append (P2-1).
    */
-  private appendJsonlAsync(streamName: string, record: unknown): void {
+  private appendJsonlAsync(streamName: 'calibration_snapshots' | 'trade_signals', record: unknown): void {
     if (!this.jsonlDir) return;
     const filePath = join(this.jsonlDir, `${streamName}.jsonl`);
     const line = `${JSON.stringify(record)}\n`;
@@ -777,6 +777,11 @@ export class StrategyStore {
         // Swallow async disk error to keep hot event loop alive
       });
     this.jsonlChains.set(streamName, next);
+    void next.then(() => {
+      if (this.jsonlChains.get(streamName) === next) {
+        this.jsonlChains.delete(streamName);
+      }
+    });
   }
 
   public async flushJsonl(): Promise<void> {

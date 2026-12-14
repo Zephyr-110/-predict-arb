@@ -19,6 +19,7 @@ import {
   type RoundRecord,
   type TradeSignalRecord,
 } from '../storage/store.ts';
+import { rememberRound } from './recentRounds.ts';
 import { TriggerEngine, type OracleMode } from './trigger.ts';
 
 export interface ActiveRoundContext {
@@ -54,6 +55,8 @@ interface PendingExecution {
   markout15sTargetMs: number;
   markout15sDone: boolean;
 }
+
+const PAPER_BOOK_LOOKBACK_MS = 30_000;
 
 /**
  * Rolling timestamped WS L2 orderbook history per market for exact t0 + delayMs,
@@ -96,6 +99,11 @@ export class OrderbookHistoryBuffer {
   public getSnapshotAt(marketId: string, targetMs: number): DualSideBook | null {
     const arr = this.books.get(marketId);
     if (!arr || arr.length === 0) return null;
+    const best = this.findSnapshotIndex(arr, targetMs);
+    return best >= 0 ? arr[best]! : null;
+  }
+
+  private findSnapshotIndex(arr: DualSideBook[], targetMs: number): number {
     let lo = 0;
     let hi = arr.length - 1;
     let best = -1;
@@ -108,11 +116,33 @@ export class OrderbookHistoryBuffer {
         hi = mid - 1;
       }
     }
-    return best >= 0 ? arr[best]! : null;
+    return best;
   }
 
   public clearMarket(marketId: string): void {
     this.books.delete(marketId);
+  }
+
+  public retainMarkets(activeMarketId: string | null, pendingMarketIds: ReadonlySet<string>): void {
+    for (const marketId of this.books.keys()) {
+      if (marketId !== activeMarketId && !pendingMarketIds.has(marketId)) {
+        this.clearMarket(marketId);
+      }
+    }
+  }
+
+  public trimBefore(marketId: string, cutoffMs: number): void {
+    const frames = this.books.get(marketId);
+    if (!frames) return;
+    // Keep the as-of snapshot at the cutoff even when the stream was quiet.
+    const keepFrom = this.findSnapshotIndex(frames, cutoffMs);
+    if (keepFrom > 0) frames.splice(0, keepFrom);
+  }
+
+  public getStats(): { marketCount: number; frameCount: number } {
+    let frameCount = 0;
+    for (const frames of this.books.values()) frameCount += frames.length;
+    return { marketCount: this.books.size, frameCount };
   }
 }
 
@@ -211,7 +241,7 @@ export class PaperTradingEngine {
   private activeSyncGateMs: number = STRATEGY_SPEC_V2_1.trigger.syncGateHardCapMs;
   private momentumFirewallEnabled = false;
 
-  private readonly capturedCalTaus = new Set<string>();
+  private readonly capturedCalTaus = new Map<string, Set<number>>();
   private readonly pendingExecutions: PendingExecution[] = [];
 
   constructor(
@@ -491,11 +521,20 @@ export class PaperTradingEngine {
 
     this.processPendingExecutions(nowMs);
 
+    const round = this.activeRound;
+    // Keep an ended market briefly for live state; a replacement can release it sooner.
+    const activeMarketId = round && nowMs <= round.endsAtMs + 60_000 ? round.marketId : null;
+    const pendingMarketIds = new Set(this.pendingExecutions.map((p) => p.signal.marketId));
+    this.bookBuffer.retainMarkets(activeMarketId, pendingMarketIds);
+    // Due targets were processed above. Future targets can still see the exact cutoff predecessor.
+    if (activeMarketId !== null) {
+      this.bookBuffer.trimBefore(activeMarketId, nowMs - PAPER_BOOK_LOOKBACK_MS);
+    }
+
     if (this.persistLiveState) {
       this.writeLiveStateSnapshot(nowMs);
     }
 
-    const round = this.activeRound;
     if (!round) return;
 
     const book = this.bookBuffer.getLatest(round.marketId);
@@ -556,11 +595,15 @@ export class PaperTradingEngine {
     const netEdgeDn = dnCost.cost0 !== null ? prob.pFinalDn - dnCost.cost0 : null;
 
     // 3. Unconditional 5 calibration snapshots at {240, 180, 120, 60, 30}s
+    let capturedTaus = this.capturedCalTaus.get(round.roundId);
     for (const targetTau of STRATEGY_SPEC_V2_1.round.calibrationTargetTauSec) {
-      const key = `${round.roundId}:${targetTau}`;
-      if (this.capturedCalTaus.has(key)) continue;
+      if (capturedTaus?.has(targetTau)) continue;
       if (Math.abs(remainingSec - targetTau) <= 0.6) {
-        this.capturedCalTaus.add(key);
+        if (!capturedTaus) {
+          capturedTaus = new Set();
+          rememberRound(this.capturedCalTaus, round.roundId, capturedTaus);
+        }
+        capturedTaus.add(targetTau);
         const breakerFlags: string[] = [];
         if (breakers.basisDeviationTripped) {
           breakerFlags.push(
@@ -879,9 +922,7 @@ export class PaperTradingEngine {
 
     this.store.resolveRound(roundId, endPrice, outcome, resolvedAtMs, settlementBasisResidualBps);
     this.trigger.resetRoundLocks(roundId);
-    for (const tau of STRATEGY_SPEC_V2_1.round.calibrationTargetTauSec) {
-      this.capturedCalTaus.delete(`${roundId}:${tau}`);
-    }
+    this.capturedCalTaus.delete(roundId);
     return outcome;
   }
 }
