@@ -1235,31 +1235,82 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
       flatPayoutPrimary,
     );
 
-    // 5. Sync Telemetry
-    const syncSamples: number[] = [];
+    // 5. Sync Telemetry (pre-aggregated 1m columns + 14-day window; zero full-history JSON.parse)
+    const SYNC_WINDOW_MS = 14 * 86_400_000;
+    const weightedPoints: Array<{ value: number; weight: number }> = [];
+    let syncSampleCount = 0;
+
     if (hasTable('sync_telemetry_1m')) {
-      const rows1m = db
-        .prepare(`SELECT samples_ms_json FROM sync_telemetry_1m`)
-        .all() as Array<{ samples_ms_json: string }>;
-      for (const r of rows1m) {
-        try {
-          const arr = JSON.parse(r.samples_ms_json) as number[];
-          for (let i = 0; i < arr.length; i++) syncSamples.push(arr[i]!);
-        } catch {
-          // ignore
+      const maxRow = db
+        .prepare(`SELECT MAX(minute_ts_ms) AS max_ts FROM sync_telemetry_1m`)
+        .get() as { max_ts: number | null } | undefined;
+      if (maxRow && maxRow.max_ts !== null) {
+        const cutoffMs = Number(maxRow.max_ts) - SYNC_WINDOW_MS;
+        const rows1m = db
+          .prepare(
+            `SELECT sample_count, sync_p50_ms, sync_p95_ms, sync_p99_ms, sync_max_ms
+             FROM sync_telemetry_1m
+             WHERE minute_ts_ms >= ?`,
+          )
+          .all(cutoffMs) as Array<{
+          sample_count: number;
+          sync_p50_ms: number;
+          sync_p95_ms: number;
+          sync_p99_ms: number;
+          sync_max_ms: number;
+        }>;
+        for (const r of rows1m) {
+          const n = Number(r.sample_count);
+          if (!Number.isFinite(n) || n <= 0) continue;
+          syncSampleCount += n;
+          weightedPoints.push(
+            { value: Number(r.sync_p50_ms), weight: 0.5 * n },
+            { value: Number(r.sync_p95_ms), weight: 0.45 * n },
+            { value: Number(r.sync_p99_ms), weight: 0.04 * n },
+            { value: Number(r.sync_max_ms), weight: 0.01 * n },
+          );
         }
       }
     }
     if (hasTable('sync_telemetry')) {
-      const legacy = db.prepare(`SELECT sync_lag_ms FROM sync_telemetry`).all() as Array<{
-        sync_lag_ms: number;
-      }>;
-      for (const r of legacy) syncSamples.push(Number(r.sync_lag_ms));
+      const maxLegacy = db
+        .prepare(`SELECT MAX(ts_ms) AS max_ts FROM sync_telemetry`)
+        .get() as { max_ts: number | null } | undefined;
+      if (maxLegacy && maxLegacy.max_ts !== null) {
+        const cutoffMs = Number(maxLegacy.max_ts) - SYNC_WINDOW_MS;
+        const legacy = db
+          .prepare(`SELECT sync_lag_ms FROM sync_telemetry WHERE ts_ms >= ?`)
+          .all(cutoffMs) as Array<{ sync_lag_ms: number }>;
+        for (const r of legacy) {
+          const v = Number(r.sync_lag_ms);
+          if (Number.isFinite(v)) {
+            syncSampleCount++;
+            weightedPoints.push({ value: v, weight: 1 });
+          }
+        }
+      }
     }
 
-    const syncP50Ms = syncSamples.length > 0 ? quantile(syncSamples, 0.5) : null;
-    const syncP95Ms = syncSamples.length > 0 ? quantile(syncSamples, 0.95) : null;
-    const syncP99Ms = syncSamples.length > 0 ? quantile(syncSamples, 0.99) : null;
+    const computeWeightedQuantile = (
+      pts: ReadonlyArray<{ value: number; weight: number }>,
+      totalW: number,
+      q: number,
+    ): number | null => {
+      if (pts.length === 0 || totalW <= 0) return null;
+      const target = q * totalW;
+      let cum = 0;
+      for (let i = 0; i < pts.length; i++) {
+        cum += pts[i]!.weight;
+        if (cum >= target - 1e-12) return pts[i]!.value;
+      }
+      return pts[pts.length - 1]!.value;
+    };
+
+    weightedPoints.sort((a, b) => a.value - b.value);
+    const totalSyncWeight = weightedPoints.reduce((acc, p) => acc + p.weight, 0);
+    const syncP50Ms = computeWeightedQuantile(weightedPoints, totalSyncWeight, 0.5);
+    const syncP95Ms = computeWeightedQuantile(weightedPoints, totalSyncWeight, 0.95);
+    const syncP99Ms = computeWeightedQuantile(weightedPoints, totalSyncWeight, 0.99);
 
     // 6. Kill switches (6 rules)
     const kCfg = STRATEGY_SPEC_V2_1.decisionGates.kill;
@@ -1337,7 +1388,7 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
       elapsedDays === 0 ? 'pending' : k5Kill ? 'kill' : k5Warn ? 'warn' : 'ok';
 
     const k6Kill =
-      syncSamples.length >= 100 && syncP95Ms !== null && syncP95Ms > kCfg.syncP95MaxMs;
+      syncSampleCount >= 100 && syncP95Ms !== null && syncP95Ms > kCfg.syncP95MaxMs;
     const k6Warn = !k6Kill && syncP95Ms !== null && syncP95Ms > kCfg.syncP95MaxMs * 0.7;
     const k6Status: SemanticStatus =
       syncP95Ms === null ? 'pending' : k6Kill ? 'kill' : k6Warn ? 'warn' : 'ok';
@@ -1417,7 +1468,7 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
         status: k6Status,
         valueText: syncP95Ms !== null ? `${syncP95Ms.toFixed(0)}ms` : '—',
         thresholdText: '≤ 2000ms',
-        detail: `样本 n=${syncSamples.length} | P50=${syncP50Ms !== null ? `${syncP50Ms.toFixed(0)}ms` : '—'}`,
+        detail: `样本 n=${syncSampleCount} | P50=${syncP50Ms !== null ? `${syncP50Ms.toFixed(0)}ms` : '—'}`,
       },
     ];
 
@@ -1443,7 +1494,7 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
       Boolean(liveRow) ||
       calRows.length > 0 ||
       primaryTrack.triggerCount > 0 ||
-      syncSamples.length > 0;
+      syncSampleCount > 0;
 
     const verdict: DashboardCalibration['verdict'] = !hasData
       ? 'NO_DATA'
@@ -1466,7 +1517,10 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
       (f) => f === 'BASIS_DEVIATION_BREAKER' || f === 'PERP_SPOT_SPREAD_BREAKER',
     );
     const warnBreakers = breakerFlags.filter(
-      (f) => f === 'BASIS_DEVIATION_BOUNDARY_WARN' || f === 'COLD_START',
+      (f) =>
+        f === 'BASIS_DEVIATION_BOUNDARY_WARN' ||
+        f === 'COLD_START' ||
+        f === 'PERP_FEED_STALE',
     );
     let breakerStatus: SemanticStatus = 'pending';
     let breakerLabel = '无数据';
@@ -1476,7 +1530,11 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
         breakerLabel = hardBreakers.join(', ');
       } else if (warnBreakers.length > 0) {
         breakerStatus = 'warn';
-        breakerLabel = warnBreakers.includes('COLD_START') ? '冷启动保护' : '基差提示';
+        breakerLabel = warnBreakers.includes('COLD_START')
+          ? '冷启动保护'
+          : warnBreakers.includes('PERP_FEED_STALE')
+            ? '合约流陈旧'
+            : '基差提示';
       } else {
         breakerStatus = 'ok';
         breakerLabel = '正常';
@@ -1531,7 +1589,7 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
         syncP50Ms,
         syncP95Ms,
         syncP99Ms,
-        syncSampleCount: syncSamples.length,
+        syncSampleCount,
         syncStatus: k6Status,
         wsReconnectCount,
         predictWsReconnects,

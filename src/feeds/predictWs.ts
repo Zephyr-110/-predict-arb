@@ -198,83 +198,87 @@ export class PredictWsClient extends EventEmitter<PredictWsEvents> {
 
     ws.addEventListener('message', (event) => {
       if (gen !== this.socketGen) return;
-      const localRecvMs = this.now();
-      this.lastMessageRecvMs = localRecvMs;
-      const text = typeof event.data === 'string' ? event.data : String(event.data);
-      let msg: Record<string, unknown>;
       try {
-        msg = JSON.parse(text) as Record<string, unknown>;
-      } catch {
-        return;
-      }
-
-      const topic = typeof msg.topic === 'string' ? msg.topic : '';
-      if (topic === 'heartbeat') {
-        const data = msg.data;
-        this.sendJson({ method: 'heartbeat', data });
-        this.lastHeartbeatRecvMs = localRecvMs;
-        const parsedTs = typeof data === 'number' ? data : Number(data);
-        const serverTsMs = Number.isFinite(parsedTs)
-          ? parsedTs > 1e12
-            ? parsedTs
-            : parsedTs * 1000
-          : localRecvMs;
-        const offset = serverTsMs - localRecvMs;
-        // Sanity check offset within ±60s to avoid non-epoch heartbeat counters polluting clock offset
-        if (Math.abs(offset) <= 60_000) {
-          this.clockOffsetSamples.push(offset);
-          if (this.clockOffsetSamples.length > 9) this.clockOffsetSamples.shift();
+        const localRecvMs = this.now();
+        this.lastMessageRecvMs = localRecvMs;
+        const text = typeof event.data === 'string' ? event.data : String(event.data);
+        let msg: Record<string, unknown>;
+        try {
+          msg = JSON.parse(text) as Record<string, unknown>;
+        } catch {
+          return;
         }
-        this.emit('heartbeat', {
-          serverTsMs,
-          localRecvMs,
-          clockOffsetMs: offset,
-        });
-        return;
-      }
 
-      if (!topic || typeof msg.data !== 'object' || msg.data === null) {
-        return;
-      }
-
-      const data = msg.data as Record<string, unknown>;
-
-      if (topic.startsWith('predictOrderbook/')) {
-        if (!this.activeTopics.has(topic)) return;
-        const marketId = topic.slice('predictOrderbook/'.length);
-        const raw = parseOrderbookPayload(marketId, data, localRecvMs);
-
-        // Monotonic version check: drop strictly older version (or stale timestamp on same version)
-        const prev = this.lastBookVersion.get(marketId);
-        if (
-          prev &&
-          (raw.version < prev.version ||
-            (raw.version === prev.version && raw.updateTimestampMs < prev.updateTimestampMs))
-        ) {
-          this.droppedOutOfOrderCount++;
-          this.emit('droppedOrderbook', {
-            marketId,
-            incomingVersion: raw.version,
-            lastVersion: prev.version,
+        const topic = typeof msg.topic === 'string' ? msg.topic : '';
+        if (topic === 'heartbeat') {
+          const data = msg.data;
+          this.sendJson({ method: 'heartbeat', data });
+          this.lastHeartbeatRecvMs = localRecvMs;
+          const parsedTs = typeof data === 'number' ? data : Number(data);
+          const serverTsMs = Number.isFinite(parsedTs)
+            ? parsedTs > 1e12
+              ? parsedTs
+              : parsedTs * 1000
+            : localRecvMs;
+          const offset = serverTsMs - localRecvMs;
+          // Sanity check offset within ±60s to avoid non-epoch heartbeat counters polluting clock offset
+          if (Math.abs(offset) <= 60_000) {
+            this.clockOffsetSamples.push(offset);
+            if (this.clockOffsetSamples.length > 9) this.clockOffsetSamples.shift();
+          }
+          this.emit('heartbeat', {
+            serverTsMs,
+            localRecvMs,
+            clockOffsetMs: offset,
           });
           return;
         }
-        this.lastBookVersion.set(marketId, {
-          version: raw.version,
-          updateTimestampMs: raw.updateTimestampMs,
-        });
 
-        const book = normalizeYesOrderbook(raw, this.orderbookOptions);
-        this.emit('orderbook', { marketId, raw, book });
-      } else if (topic.startsWith('predictTradingStatus/')) {
-        const marketId = topic.slice('predictTradingStatus/'.length);
-        this.emit('tradingStatus', { marketId, data, localRecvMs });
-      } else if (topic.startsWith('predictMarketStatus/')) {
-        const marketId = topic.slice('predictMarketStatus/'.length);
-        this.emit('marketStatus', { marketId, data, localRecvMs });
-      } else if (topic.startsWith('predictMarketChanged/')) {
-        const marketId = topic.slice('predictMarketChanged/'.length);
-        this.emit('marketChanged', { marketId, data, localRecvMs });
+        if (!topic || typeof msg.data !== 'object' || msg.data === null) {
+          return;
+        }
+
+        const data = msg.data as Record<string, unknown>;
+
+        if (topic.startsWith('predictOrderbook/')) {
+          if (!this.activeTopics.has(topic)) return;
+          const marketId = topic.slice('predictOrderbook/'.length);
+          const raw = parseOrderbookPayload(marketId, data, localRecvMs);
+
+          // Monotonic version check: drop strictly older version (or stale timestamp on same version)
+          const prev = this.lastBookVersion.get(marketId);
+          if (
+            prev &&
+            (raw.version < prev.version ||
+              (raw.version === prev.version && raw.updateTimestampMs < prev.updateTimestampMs))
+          ) {
+            this.droppedOutOfOrderCount++;
+            this.emit('droppedOrderbook', {
+              marketId,
+              incomingVersion: raw.version,
+              lastVersion: prev.version,
+            });
+            return;
+          }
+          this.lastBookVersion.set(marketId, {
+            version: raw.version,
+            updateTimestampMs: raw.updateTimestampMs,
+          });
+
+          const book = normalizeYesOrderbook(raw, this.orderbookOptions);
+          this.emit('orderbook', { marketId, raw, book });
+        } else if (topic.startsWith('predictTradingStatus/')) {
+          const marketId = topic.slice('predictTradingStatus/'.length);
+          this.emit('tradingStatus', { marketId, data, localRecvMs });
+        } else if (topic.startsWith('predictMarketStatus/')) {
+          const marketId = topic.slice('predictMarketStatus/'.length);
+          this.emit('marketStatus', { marketId, data, localRecvMs });
+        } else if (topic.startsWith('predictMarketChanged/')) {
+          const marketId = topic.slice('predictMarketChanged/'.length);
+          this.emit('marketChanged', { marketId, data, localRecvMs });
+        }
+      } catch (err) {
+        this.emit('error', err instanceof Error ? err : new Error(String(err)));
       }
     });
 

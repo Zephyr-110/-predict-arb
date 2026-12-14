@@ -1,6 +1,7 @@
 import { runDailyWalkForwardFreeze } from '../analytics/walkForward.ts';
 import { loadDotEnv } from '../config/envLoader.ts';
 import { computeSpecHash, loadRuntimeConfig, STRATEGY_SPEC_V2_1 } from '../config/specV21.ts';
+import { createNonReentrantRunner, RateLimitedLogger } from '../engine/paperGuards.ts';
 import { PaperTradingEngine, type ActiveRoundContext } from '../engine/paperRunner.ts';
 import {
   expireUnsettledRounds,
@@ -27,8 +28,9 @@ async function main(): Promise<void> {
     flatPayoutPrimary: cfg.flatPayoutPrimary,
   });
 
-  const runId = `live_paper_${Date.now()}`;
-  store.recordRun(runId, cfg.targetSymbol, 'LIVE_PAPER', Date.now());
+  const startedAtMs = Date.now();
+  const runId = `live_paper_${startedAtMs}`;
+  const rateLog = new RateLimitedLogger({ intervalMs: 60_000 });
 
   console.log(
     `[PAPER] Starting Predict.fun 5m Strategy v${STRATEGY_SPEC_V2_1.version} (specHash=${computeSpecHash()})`,
@@ -38,8 +40,8 @@ async function main(): Promise<void> {
     `[PAPER] Network=${cfg.predictNetwork} Symbol=${cfg.targetSymbol} FlatPrimary=${cfg.flatPayoutPrimary} DeductPending=${cfg.deductPendingSettlements} DB=${cfg.dbPath}`,
   );
 
-  const today = toUtcDay(Date.now());
-  const initFrozen = runDailyWalkForwardFreeze(store, today, Date.now());
+  const today = toUtcDay(startedAtMs);
+  const initFrozen = runDailyWalkForwardFreeze(store, today, startedAtMs);
   console.log(
     `[PAPER] Frozen daily params (${today}): alpha=${initFrozen.fusion.alpha.toFixed(4)}, gamma=${initFrozen.fusion.gamma.toFixed(4)}, syncGate=${initFrozen.record.syncGateMs}ms, momFirewall=${initFrozen.record.momentumFirewallEnabled}`,
   );
@@ -47,6 +49,9 @@ async function main(): Promise<void> {
   const engine = new PaperTradingEngine(store, {
     flatPayoutPrimary: cfg.flatPayoutPrimary,
     oracleMode: 'BOUNDARY',
+    symbol: cfg.targetSymbol,
+    processStartedAtMs: startedAtMs,
+    nowMs: startedAtMs,
     hooks: {
       onUtcDayRollover(newUtcDay, nowMs) {
         const res = runDailyWalkForwardFreeze(store, newUtcDay, nowMs);
@@ -61,6 +66,16 @@ async function main(): Promise<void> {
       },
     },
   });
+
+  store.recordRun(runId, cfg.targetSymbol, 'LIVE_PAPER', startedAtMs, {
+    volRestoredFromCheckpoint: engine.volRestoredFromCheckpoint,
+    checkpointGapSec: engine.checkpointGapSec,
+  });
+
+  const initVol = engine.volatility.getSnapshot();
+  console.log(
+    `[CHECKPOINT] vol_restored_from_checkpoint=${engine.volRestoredFromCheckpoint ? 1 : 0} vol_restored=${engine.volRestoredFromCheckpoint ? 1 : 0} checkpoint_gap_sec=${engine.checkpointGapSec === null ? 'none' : engine.checkpointGapSec.toFixed(2)} coldStart=${initVol.coldStart} (${initVol.slowReturnCount}/60m)`,
+  );
 
   // P0-2: Calibrate Binance server clock offset on startup (and refresh every 10 minutes)
   const syncBinanceClock = async (): Promise<void> => {
@@ -101,45 +116,73 @@ async function main(): Promise<void> {
 
   const attachOracle = (adapter: OracleFeedAdapter): void => {
     adapter.on('print', (p) => {
-      const updated = engine.onOraclePrint(p.price, p.oracleTsMs);
-      if (!updated) {
-        console.log(
-          `[ORACLE:${adapter.providerName}] Skipped print ts=${p.oracleTsMs} (no matching historical 1s spot bar or duplicate ts)`,
+      try {
+        const updated = engine.onOraclePrint(p.price, p.oracleTsMs);
+        if (!updated) {
+          console.log(
+            `[ORACLE:${adapter.providerName}] Skipped print ts=${p.oracleTsMs} (no matching historical 1s spot bar or duplicate ts)`,
+          );
+        }
+      } catch (err) {
+        rateLog.error(
+          `ORACLE_${adapter.providerName}`,
+          `[ORACLE:${adapter.providerName}] Handler error: ${err instanceof Error ? err.message : String(err)}`,
         );
       }
     });
     adapter.on('error', (err) => {
-      console.error(`[ORACLE:${adapter.providerName}] ${err.message}`);
+      rateLog.error(`ORACLE_ERR_${adapter.providerName}`, `[ORACLE:${adapter.providerName}] ${err.message}`);
     });
     adapter.start();
   };
   attachOracle(boundaryOracle);
 
   binance.on('spot', (ev) => {
-    if (ev.source === 'bookTicker') {
-      engine.onSpotTick(
-        { price: ev.price, tsMs: ev.localRecvMs, bid: ev.bid, ask: ev.ask },
-        ev.localRecvMs,
+    try {
+      if (ev.source === 'bookTicker') {
+        engine.onSpotTick(
+          { price: ev.price, tsMs: ev.localRecvMs, bid: ev.bid, ask: ev.ask },
+          ev.localRecvMs,
+        );
+      }
+    } catch (err) {
+      rateLog.error(
+        'BINANCE_SPOT_CB',
+        `[BINANCE:spot] Callback error: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
   });
   binance.on('perp', (ev) => {
-    // Strictly breaker-only
-    engine.onPerpPrice(ev.price);
+    try {
+      // Strictly breaker-only
+      engine.onPerpPrice(ev.price, ev.localRecvMs);
+    } catch (err) {
+      rateLog.error(
+        'BINANCE_PERP_CB',
+        `[BINANCE:perp] Callback error: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
   });
   binance.on('reconnect', ({ stream, reason, attempt }) => {
     engine.recordWsReconnect('binance');
     console.warn(`[BINANCE:${stream}] Watchdog/reconnect triggered (reason=${reason}, attempt=${attempt})`);
   });
   binance.on('error', ({ stream, error }) => {
-    console.error(`[BINANCE:${stream}] ${error.message}`);
+    rateLog.error(`BINANCE_ERR_${stream}`, `[BINANCE:${stream}] ${error.message}`);
   });
 
   predictWs.on('open', () => {
     console.log('[PREDICT-WS] Connected (permessage-deflate active)');
   });
   predictWs.on('heartbeat', () => {
-    engine.setPredictClockOffsetMs(predictWs.getClockOffsetMs());
+    try {
+      engine.setPredictClockOffsetMs(predictWs.getClockOffsetMs());
+    } catch (err) {
+      rateLog.error(
+        'PREDICT_HB_CB',
+        `[PREDICT-WS] Heartbeat callback error: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
   });
   predictWs.on('reconnectScheduled', ({ reason, attempt }) => {
     engine.recordWsReconnect('predict');
@@ -147,33 +190,42 @@ async function main(): Promise<void> {
   });
   // P0-3: On reconnect, wipe stale book cache and REST-align active orderbooks
   predictWs.on('reconnected', ({ marketIds }) => {
-    console.warn(`[PREDICT-WS] Reconnected -> clearing cache & REST-aligning ${marketIds.join(',')}`);
-    for (const mid of marketIds) {
-      const round = currentRound;
-      engine.bookBuffer.clearMarket(mid);
-      void rest
-        .getOrderbook(mid)
-        .then((raw) => {
-          if (currentRound !== round) return;
-          const book = normalizeYesOrderbook(raw, {
-            deductPendingSettlements: cfg.deductPendingSettlements,
-          });
-          const applied = engine.onRestOrderbook(book);
-          if (!applied) {
-            console.log(
-              `[PREDICT-WS] Ignored stale REST backfill market=${mid} version=${book.version} (newer WS snapshot already present)`,
+    try {
+      console.warn(`[PREDICT-WS] Reconnected -> clearing cache & REST-aligning ${marketIds.join(',')}`);
+      for (const mid of marketIds) {
+        const round = currentRound;
+        engine.bookBuffer.clearMarket(mid);
+        void rest
+          .getOrderbook(mid)
+          .then((raw) => {
+            if (currentRound !== round) return;
+            const book = normalizeYesOrderbook(raw, {
+              deductPendingSettlements: cfg.deductPendingSettlements,
+            });
+            const applied = engine.onRestOrderbook(book);
+            if (!applied) {
+              console.log(
+                `[PREDICT-WS] Ignored stale REST backfill market=${mid} version=${book.version} (newer WS snapshot already present)`,
+              );
+            }
+          })
+          .catch((err) => {
+            rateLog.warn(
+              'PREDICT_REST_ALIGN',
+              `[PREDICT-WS] REST align failed for market ${mid}: ${err instanceof Error ? err.message : String(err)}`,
             );
-          }
-        })
-        .catch((err) => {
-          console.warn(
-            `[PREDICT-WS] REST align failed for market ${mid}: ${err instanceof Error ? err.message : String(err)}`,
-          );
-        });
+          });
+      }
+    } catch (err) {
+      rateLog.error(
+        'PREDICT_RECONNECTED_CB',
+        `[PREDICT-WS] Reconnected callback error: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
   });
   predictWs.on('droppedOrderbook', ({ marketId, incomingVersion, lastVersion }) => {
-    console.warn(
+    rateLog.warn(
+      'PREDICT_DROPPED_BOOK',
       `[PREDICT-WS] Dropped out-of-order book market=${marketId} version=${incomingVersion} < ${lastVersion}`,
     );
   });
@@ -183,46 +235,67 @@ async function main(): Promise<void> {
   let pendingCmpSuppressed = 0;
 
   predictWs.on('orderbook', ({ book }) => {
-    if (logPendingCmpEnabled && book.pendingComparison) {
-      const now = Date.now();
-      if (now - lastPendingCmpLogMs >= 60_000) {
-        const pc = book.pendingComparison;
-        console.log(
-          `[PENDING-CMP] market=${book.marketId} deducted=${pc.deducted} askLvls=${pc.pendingAskLevels} bidLvls=${pc.pendingBidLevels} rawAsk0=${pc.rawBestAskShares} afterDeductAsk0=${pc.afterDeductBestAskShares} suppressed=${pendingCmpSuppressed}`,
-        );
-        lastPendingCmpLogMs = now;
-        pendingCmpSuppressed = 0;
-      } else {
-        pendingCmpSuppressed++;
+    try {
+      if (logPendingCmpEnabled && book.pendingComparison) {
+        const now = Date.now();
+        if (now - lastPendingCmpLogMs >= 60_000) {
+          const pc = book.pendingComparison;
+          console.log(
+            `[PENDING-CMP] market=${book.marketId} deducted=${pc.deducted} askLvls=${pc.pendingAskLevels} bidLvls=${pc.pendingBidLevels} rawAsk0=${pc.rawBestAskShares} afterDeductAsk0=${pc.afterDeductBestAskShares} suppressed=${pendingCmpSuppressed}`,
+          );
+          lastPendingCmpLogMs = now;
+          pendingCmpSuppressed = 0;
+        } else {
+          pendingCmpSuppressed++;
+        }
       }
+      engine.onOrderbook(book);
+    } catch (err) {
+      rateLog.error(
+        'PREDICT_BOOK_CB',
+        `[PREDICT-WS] Orderbook callback error: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
-    engine.onOrderbook(book);
   });
   predictWs.on('tradingStatus', ({ marketId, data }) => {
-    if (currentRound && currentRound.marketId === marketId) {
-      const status = String(data.tradingStatus ?? data.status ?? '').toUpperCase();
-      if (status) {
-        currentRound.tradingOpen = status === 'OPEN' || status === 'ACTIVE';
+    try {
+      if (currentRound && currentRound.marketId === marketId) {
+        const status = String(data.tradingStatus ?? data.status ?? '').toUpperCase();
+        if (status) {
+          currentRound.tradingOpen = status === 'OPEN' || status === 'ACTIVE';
+        }
       }
+    } catch (err) {
+      rateLog.error(
+        'PREDICT_TRADING_STATUS_CB',
+        `[PREDICT-WS] tradingStatus callback error: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
   });
   predictWs.on('marketChanged', ({ marketId, data }) => {
-    const startPrice = Number(
-      (data.variantData as Record<string, unknown> | undefined)?.startPrice ?? data.startPrice,
-    );
-    if (
-      currentRound &&
-      currentRound.marketId === marketId &&
-      Number.isFinite(startPrice) &&
-      startPrice > 0
-    ) {
-      // P2-2: Sync SQLite rounds.s0 alongside activeRound.s0
-      engine.updateActiveRoundS0(marketId, startPrice);
-      boundaryOracle.pushRoundBoundaryPrice(marketId, startPrice, currentRound.startsAtMs);
+    try {
+      const startPrice = Number(
+        (data.variantData as Record<string, unknown> | undefined)?.startPrice ?? data.startPrice,
+      );
+      if (
+        currentRound &&
+        currentRound.marketId === marketId &&
+        Number.isFinite(startPrice) &&
+        startPrice > 0
+      ) {
+        // P2-2: Sync SQLite rounds.s0 alongside activeRound.s0
+        engine.updateActiveRoundS0(marketId, startPrice);
+        boundaryOracle.pushRoundBoundaryPrice(marketId, startPrice, currentRound.startsAtMs, 'START');
+      }
+    } catch (err) {
+      rateLog.error(
+        'PREDICT_MARKET_CHANGED_CB',
+        `[PREDICT-WS] marketChanged callback error: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
   });
   predictWs.on('error', (err) => {
-    console.error(`[PREDICT-WS] ${err.message}`);
+    rateLog.error('PREDICT_WS_ERR', `[PREDICT-WS] ${err.message}`);
   });
 
   const activateMarket = (m: PredictMarketInfo): void => {
@@ -264,7 +337,7 @@ async function main(): Promise<void> {
 
     engine.setActiveRound(currentRound);
     predictWs.subscribeMarket(m.id);
-    boundaryOracle.pushRoundBoundaryPrice(m.id, s0, startsAtMs);
+    boundaryOracle.pushRoundBoundaryPrice(m.id, s0, startsAtMs, 'START');
 
     if (
       (cfg.oracleProvider === 'auto' || cfg.oracleProvider === 'pyth-hermes') &&
@@ -287,7 +360,7 @@ async function main(): Promise<void> {
     );
   };
 
-  const pollDiscovery = async (): Promise<void> => {
+  const discoveryRunner = createNonReentrantRunner(async (): Promise<void> => {
     try {
       const markets = await rest.discoverActive5mMarkets(cfg.targetSymbol, cfg.marketVariant);
       const now = Date.now();
@@ -299,8 +372,15 @@ async function main(): Promise<void> {
       );
       if (live) activateMarket(live);
     } catch (err) {
-      console.error(`[DISCOVERY] ${err instanceof Error ? err.message : String(err)}`);
+      rateLog.error(
+        'DISCOVERY',
+        `[DISCOVERY] ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
+  });
+
+  const pollDiscovery = async (): Promise<void> => {
+    await discoveryRunner.run();
   };
 
   let settlementPolling = false;
@@ -318,9 +398,14 @@ async function main(): Promise<void> {
         fetchMarket: (marketId) => rest.getMarket(marketId),
         onResolved: (roundId, r, endPrice, _outcome, resolvedAtMs) => {
           engine.resolveRound(roundId, endPrice, r.s0, resolvedAtMs, r.endsAtMs);
-          boundaryOracle.pushRoundBoundaryPrice(r.marketId, endPrice, r.endsAtMs);
+          boundaryOracle.pushRoundBoundaryPrice(r.marketId, endPrice, r.endsAtMs, 'END');
         },
       });
+    } catch (err) {
+      rateLog.error(
+        'SETTLE_POLL',
+        `[SETTLE-POLL] ${err instanceof Error ? err.message : String(err)}`,
+      );
     } finally {
       settlementPolling = false;
     }
@@ -332,17 +417,25 @@ async function main(): Promise<void> {
   await pollSettlement();
 
   const tickTimer = setInterval(() => {
-    const now = Date.now();
-    engine.onTick(now);
-    if (currentRound && now > currentRound.endsAtMs + 1000) {
-      unresolvedRounds.set(currentRound.roundId, currentRound);
-      predictWs.unsubscribeMarket(currentRound.marketId);
-      currentRound = null;
+    try {
+      const now = Date.now();
+      engine.onTick(now);
+      if (currentRound && now > currentRound.endsAtMs + 1000) {
+        unresolvedRounds.set(currentRound.roundId, currentRound);
+        predictWs.unsubscribeMarket(currentRound.marketId);
+        currentRound = null;
+      }
+    } catch (err) {
+      rateLog.error(
+        'TICK_TIMER',
+        `[TICK] Unhandled tick error: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
   }, STRATEGY_SPEC_V2_1.round.evalIntervalMs);
 
   const pollTimer = setInterval(() => {
-    void pollDiscovery().then(pollSettlement);
+    void pollDiscovery();
+    void pollSettlement();
   }, 5000);
 
   const clockTimer = setInterval(() => {
@@ -350,19 +443,41 @@ async function main(): Promise<void> {
   }, 600_000);
 
   const statusTimer = setInterval(() => {
-    const vol = engine.volatility.getSnapshot();
-    const b = engine.basis.getState();
-    console.log(
-      `[HEARTBEAT] coldStart=${vol.coldStart} (${vol.slowReturnCount}/60m) sigmaEff=${vol.sigmaEff.toFixed(5)} sSigma=${vol.sSigma.toFixed(3)} basisEwma=${(b.basisEwma * 1e4).toFixed(2)}bps mode=${engine.getOracleMode()} badTicks=${vol.badTicksFiltered} droppedBooks=${predictWs.droppedOutOfOrderCount}`,
-    );
+    try {
+      const vol = engine.volatility.getSnapshot();
+      const b = engine.basis.getState();
+      console.log(
+        `[HEARTBEAT] coldStart=${vol.coldStart} (${vol.slowReturnCount}/60m) sigmaEff=${vol.sigmaEff.toFixed(5)} sSigma=${vol.sSigma.toFixed(3)} basisEwma=${(b.basisEwma * 1e4).toFixed(2)}bps mode=${engine.getOracleMode()} badTicks=${vol.badTicksFiltered} droppedBooks=${predictWs.droppedOutOfOrderCount}`,
+      );
+    } catch (err) {
+      rateLog.error(
+        'STATUS_TIMER',
+        `[HEARTBEAT] Error: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
   }, 60_000);
 
   const memoryTimer = setInterval(() => {
-    const { rss, heapUsed } = process.memoryUsage();
-    const { marketCount, frameCount } = engine.bookBuffer.getStats();
-    console.log(
-      `[MEMORY] rssBytes=${rss} heapUsedBytes=${heapUsed} bookMarkets=${marketCount} bookFrames=${frameCount}`,
-    );
+    try {
+      store.checkpointWal('PASSIVE');
+      const { rss, heapUsed, heapTotal, external, arrayBuffers } = process.memoryUsage();
+      const { marketCount, frameCount } = engine.bookBuffer.getStats();
+      const { tickCount: spotTicks } = engine.spotBuffer.getStats();
+      const jsonl = store.getJsonlStats();
+      const activeResources =
+        typeof process.getActiveResourcesInfo === 'function'
+          ? process.getActiveResourcesInfo().length
+          : -1;
+      const walBytes = store.getWalSizeBytes();
+      console.log(
+        `[MEMORY] rssBytes=${rss} heapUsedBytes=${heapUsed} heapTotalBytes=${heapTotal} externalBytes=${external} arrayBuffersBytes=${arrayBuffers} activeResources=${activeResources} walBytes=${walBytes} bookMarkets=${marketCount} bookFrames=${frameCount} spotTicks=${spotTicks} jsonlQueue=${jsonl.queueLength} jsonlDropped=${jsonl.droppedCount} jsonlErrors=${jsonl.writeErrorCount}`,
+      );
+    } catch (err) {
+      rateLog.error(
+        'MEMORY_TIMER',
+        `[MEMORY] Maintenance/log error: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
   }, 600_000);
 
   const shutdown = (): void => {
@@ -376,6 +491,18 @@ async function main(): Promise<void> {
     predictWs.close();
     activeOracle.stop();
     boundaryOracle.stop();
+    try {
+      engine.saveStateCheckpoint(Date.now());
+    } catch (err) {
+      console.warn(
+        `[CHECKPOINT] Shutdown save failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    try {
+      store.checkpointWal('PASSIVE');
+    } catch {
+      // ignore on shutdown
+    }
     void store.flushJsonl().finally(() => {
       store.close();
       process.exit(0);

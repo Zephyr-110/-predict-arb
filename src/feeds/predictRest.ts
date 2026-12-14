@@ -233,15 +233,44 @@ export function inferOutcomeFromPrices(
   return 'FLAT';
 }
 
+export interface PredictRestClientOptions {
+  timeoutMs?: number;
+  /** Backoff delays in ms before retry #1, #2, ... (default [500, 1500]). */
+  retryDelaysMs?: readonly number[];
+  /** Injectable sleep for deterministic unit/soak tests. */
+  sleep?: (ms: number) => Promise<void>;
+  /** Injectable fetch implementation for deterministic unit/soak tests. */
+  fetchFn?: typeof fetch;
+}
+
+const DEFAULT_RETRY_DELAYS_MS: readonly number[] = [500, 1500];
+
 export class PredictRestClient {
   private readonly baseUrl: string;
   private readonly apiKey: string;
   private readonly timeoutMs: number;
+  private readonly retryDelaysMs: readonly number[];
+  private readonly sleep: (ms: number) => Promise<void>;
+  private readonly fetchFn: typeof fetch;
 
-  constructor(config: Pick<RuntimeConfig, 'predictRestUrl' | 'predictApiKey'>, timeoutMs = 12000) {
+  constructor(
+    config: Pick<RuntimeConfig, 'predictRestUrl' | 'predictApiKey'>,
+    timeoutOrOptions: number | PredictRestClientOptions = 12000,
+  ) {
     this.baseUrl = config.predictRestUrl.replace(/\/+$/, '');
     this.apiKey = config.predictApiKey;
-    this.timeoutMs = timeoutMs;
+    if (typeof timeoutOrOptions === 'number') {
+      this.timeoutMs = timeoutOrOptions;
+      this.retryDelaysMs = DEFAULT_RETRY_DELAYS_MS;
+      this.sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+      this.fetchFn = fetch;
+    } else {
+      this.timeoutMs = timeoutOrOptions.timeoutMs ?? 12000;
+      this.retryDelaysMs = timeoutOrOptions.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
+      this.sleep =
+        timeoutOrOptions.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+      this.fetchFn = timeoutOrOptions.fetchFn ?? fetch;
+    }
   }
 
   private async requestJson(path: string, query?: Record<string, string>): Promise<unknown> {
@@ -259,10 +288,11 @@ export class PredictRestClient {
       headers['x-api-key'] = this.apiKey;
     }
 
+    const maxAttempts = this.retryDelaysMs.length + 1;
     let lastErr: unknown = null;
-    for (let attempt = 0; attempt < 3; attempt++) {
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
       try {
-        const res = await fetch(url, {
+        const res = await this.fetchFn(url, {
           method: 'GET',
           headers,
           signal: AbortSignal.timeout(this.timeoutMs),
@@ -270,8 +300,8 @@ export class PredictRestClient {
 
         if (!res.ok) {
           const text = await res.text().catch(() => '');
-          // Don't retry 4xx auth/not_found errors
-          if (res.status >= 400 && res.status < 500) {
+          // Don't retry 4xx auth/not_found errors (except 429 rate limit)
+          if (res.status >= 400 && res.status < 500 && res.status !== 429) {
             throw new Error(`Predict REST ${path} failed (${res.status}): ${text.slice(0, 300)}`);
           }
           throw new Error(`Predict REST ${path} retryable (${res.status}): ${text.slice(0, 300)}`);
@@ -281,6 +311,10 @@ export class PredictRestClient {
         lastErr = err;
         const msg = err instanceof Error ? err.message : String(err);
         if (msg.includes('failed (4')) throw err;
+        const backoffMs = this.retryDelaysMs[attempt];
+        if (backoffMs !== undefined && backoffMs > 0) {
+          await this.sleep(backoffMs);
+        }
       }
     }
     throw lastErr;

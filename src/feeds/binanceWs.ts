@@ -262,49 +262,56 @@ export class BinanceDualFeed extends EventEmitter<BinanceFeedEvents> {
 
     ws.addEventListener('message', (ev) => {
       if (gen !== this.spotGen) return;
-      const localRecvMs = this.now();
-      let parsed: { stream?: string; data?: Record<string, unknown> };
       try {
-        parsed = JSON.parse(String(ev.data)) as {
-          stream?: string;
-          data?: Record<string, unknown>;
-        };
-      } catch {
-        return;
-      }
-
-      const stream = parsed.stream ?? '';
-      const d = parsed.data ?? (parsed as unknown as Record<string, unknown>);
-
-      if (stream.endsWith('@bookTicker') || ('b' in d && 'a' in d && !('p' in d))) {
-        const bid = Number(d.b);
-        const ask = Number(d.a);
-        if (Number.isFinite(bid) && Number.isFinite(ask) && bid > 0 && ask > 0) {
-          this.lastSpotBookTickerRecvMs = localRecvMs;
-          this.lastSpotRecvMs = localRecvMs;
-          this.emit('spot', {
-            symbol: this.symbolLower.toUpperCase(),
-            price: (bid + ask) / 2,
-            bid,
-            ask,
-            eventTimeMs: typeof d.E === 'number' ? d.E : null,
-            localRecvMs,
-            source: 'bookTicker',
-          });
+        const localRecvMs = this.now();
+        let parsed: { stream?: string; data?: Record<string, unknown> };
+        try {
+          parsed = JSON.parse(String(ev.data)) as {
+            stream?: string;
+            data?: Record<string, unknown>;
+          };
+        } catch {
+          return;
         }
-      } else if (this.includeAggTrade && (stream.endsWith('@aggTrade') || d.e === 'aggTrade')) {
-        // NOTE: aggTrade does NOT update lastSpotBookTickerRecvMs / lastSpotRecvMs liveness!
-        const price = Number(d.p);
-        const eventTimeMs = Number(d.E ?? d.T);
-        if (Number.isFinite(price) && price > 0) {
-          this.emit('spot', {
-            symbol: this.symbolLower.toUpperCase(),
-            price,
-            eventTimeMs: Number.isFinite(eventTimeMs) ? eventTimeMs : null,
-            localRecvMs,
-            source: 'aggTrade',
-          });
+
+        const stream = parsed.stream ?? '';
+        const d = parsed.data ?? (parsed as unknown as Record<string, unknown>);
+
+        if (stream.endsWith('@bookTicker') || ('b' in d && 'a' in d && !('p' in d))) {
+          const bid = Number(d.b);
+          const ask = Number(d.a);
+          if (Number.isFinite(bid) && Number.isFinite(ask) && bid > 0 && ask > 0) {
+            this.lastSpotBookTickerRecvMs = localRecvMs;
+            this.lastSpotRecvMs = localRecvMs;
+            this.emit('spot', {
+              symbol: this.symbolLower.toUpperCase(),
+              price: (bid + ask) / 2,
+              bid,
+              ask,
+              eventTimeMs: typeof d.E === 'number' ? d.E : null,
+              localRecvMs,
+              source: 'bookTicker',
+            });
+          }
+        } else if (this.includeAggTrade && (stream.endsWith('@aggTrade') || d.e === 'aggTrade')) {
+          // NOTE: aggTrade does NOT update lastSpotBookTickerRecvMs / lastSpotRecvMs liveness!
+          const price = Number(d.p);
+          const eventTimeMs = Number(d.E ?? d.T);
+          if (Number.isFinite(price) && price > 0) {
+            this.emit('spot', {
+              symbol: this.symbolLower.toUpperCase(),
+              price,
+              eventTimeMs: Number.isFinite(eventTimeMs) ? eventTimeMs : null,
+              localRecvMs,
+              source: 'aggTrade',
+            });
+          }
         }
+      } catch (err) {
+        this.emit('error', {
+          stream: 'spot',
+          error: err instanceof Error ? err : new Error(String(err)),
+        });
       }
     });
 
@@ -337,27 +344,34 @@ export class BinanceDualFeed extends EventEmitter<BinanceFeedEvents> {
 
     ws.addEventListener('message', (ev) => {
       if (gen !== this.perpGen) return;
-      const localRecvMs = this.now();
-      let d: Record<string, unknown>;
       try {
-        d = JSON.parse(String(ev.data)) as Record<string, unknown>;
-      } catch {
-        return;
-      }
-      const bid = Number(d.b);
-      const ask = Number(d.a);
-      if (Number.isFinite(bid) && Number.isFinite(ask) && bid > 0 && ask > 0) {
-        const price = (bid + ask) / 2;
-        this.lastPerpRecvMs = localRecvMs;
-        this.lastPerpPrice = price;
-        const eventTimeMs = Number(d.E ?? d.T);
-        this.emit('perp', {
-          symbol: this.symbolLower.toUpperCase(),
-          price,
-          bid,
-          ask,
-          eventTimeMs: Number.isFinite(eventTimeMs) ? eventTimeMs : null,
-          localRecvMs,
+        const localRecvMs = this.now();
+        let d: Record<string, unknown>;
+        try {
+          d = JSON.parse(String(ev.data)) as Record<string, unknown>;
+        } catch {
+          return;
+        }
+        const bid = Number(d.b);
+        const ask = Number(d.a);
+        if (Number.isFinite(bid) && Number.isFinite(ask) && bid > 0 && ask > 0) {
+          const price = (bid + ask) / 2;
+          this.lastPerpRecvMs = localRecvMs;
+          this.lastPerpPrice = price;
+          const eventTimeMs = Number(d.E ?? d.T);
+          this.emit('perp', {
+            symbol: this.symbolLower.toUpperCase(),
+            price,
+            bid,
+            ask,
+            eventTimeMs: Number.isFinite(eventTimeMs) ? eventTimeMs : null,
+            localRecvMs,
+          });
+        }
+      } catch (err) {
+        this.emit('error', {
+          stream: 'perp',
+          error: err instanceof Error ? err : new Error(String(err)),
         });
       }
     });

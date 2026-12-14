@@ -1,5 +1,7 @@
 import { EventEmitter } from 'node:events';
 
+export type RoundBoundaryKind = 'START' | 'END';
+
 export interface OraclePrint {
   provider: 'PYTH' | 'CHAINLINK' | 'PREDICT_ROUND_BOUNDARY';
   feedId: string;
@@ -7,6 +9,7 @@ export interface OraclePrint {
   /** Official oracle publish timestamp in ms (used for strict deduplication) */
   oracleTsMs: number;
   localRecvMs: number;
+  boundaryKind?: RoundBoundaryKind;
 }
 
 export interface OracleFeedEvents {
@@ -137,7 +140,8 @@ export class PredictRoundBoundaryOracleFeed
   implements OracleFeedAdapter
 {
   public readonly providerName = 'predict-round-boundary';
-  private lastTsMs = -1;
+  private readonly maxDedupEntries = 1024;
+  private readonly seenBoundaries = new Set<string>();
 
   public start(): void {
     // Passive push adapter fed by PredictRest/WS round transitions
@@ -147,15 +151,33 @@ export class PredictRoundBoundaryOracleFeed
     // Nothing to close
   }
 
-  public pushRoundBoundaryPrice(feedId: string, price: number, boundaryTsMs: number): void {
-    if (!Number.isFinite(price) || price <= 0 || boundaryTsMs <= this.lastTsMs) return;
-    this.lastTsMs = boundaryTsMs;
+  /**
+   * Emit a round boundary price print, deduplicating by `(feedId, boundaryKind, boundaryTsMs)`.
+   * Allows START (s0) and END (endPrice) sharing the same boundary timestamp to be handled
+   * independently without swallowing each other.
+   */
+  public pushRoundBoundaryPrice(
+    feedId: string,
+    price: number,
+    boundaryTsMs: number,
+    boundaryKind: RoundBoundaryKind = 'START',
+  ): boolean {
+    if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(boundaryTsMs)) return false;
+    const dedupKey = `${feedId}:${boundaryKind}:${boundaryTsMs}`;
+    if (this.seenBoundaries.has(dedupKey)) return false;
+    this.seenBoundaries.add(dedupKey);
+    if (this.seenBoundaries.size > this.maxDedupEntries) {
+      const oldest = this.seenBoundaries.values().next();
+      if (!oldest.done) this.seenBoundaries.delete(oldest.value);
+    }
     this.emit('print', {
       provider: 'PREDICT_ROUND_BOUNDARY',
       feedId,
       price,
       oracleTsMs: boundaryTsMs,
       localRecvMs: Date.now(),
+      boundaryKind,
     });
+    return true;
   }
 }

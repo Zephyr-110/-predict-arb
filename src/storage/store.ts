@@ -1,8 +1,9 @@
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, statSync } from 'node:fs';
 import { appendFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { computeSpecHash, STRATEGY_SPEC_V2_1 } from '../config/specV21.ts';
+import { RateLimitedLogger, type LogSink } from '../engine/paperGuards.ts';
 import {
   computeSettlementPayout,
   computeTradePnl,
@@ -265,6 +266,37 @@ export interface LiveStateRecord {
   predictWsReconnects: number;
   binanceWsReconnects: number;
   oracleMode: string;
+  volRestoredFromCheckpoint?: boolean;
+  checkpointGapSec?: number | null;
+}
+
+export interface EngineStateCheckpointRecord {
+  savedAtMs: number;
+  symbol: string;
+  volStateJson: string;
+  basisStateJson: string;
+}
+
+export interface RoundSignalLockRow {
+  roundId: string;
+  track: SignalTrack;
+  exclusionReasons: string[];
+}
+
+export interface JsonlStats {
+  queueLength: number;
+  maxQueueSize: number;
+  droppedCount: number;
+  writeErrorCount: number;
+}
+
+export interface StrategyStoreOptions {
+  jsonlDir?: string | null;
+  flatPayoutPrimary?: number;
+  maxJsonlQueueSize?: number;
+  jsonlWarnIntervalMs?: number;
+  logger?: LogSink;
+  appendFileFn?: (path: string, data: string, encoding: BufferEncoding) => Promise<void>;
 }
 
 export interface SyncTelemetrySample {
@@ -301,11 +333,27 @@ export function toUtcDay(tsMs: number): string {
  * - Async non-blocking JSONL append queue with flush support.
  * - Idempotent `ALTER TABLE ADD COLUMN` migrations for existing v2.1 SQLite files.
  */
+const DEFAULT_JOURNAL_SIZE_LIMIT_BYTES = 32 * 1024 * 1024; // 32 MiB
+const DEFAULT_MAX_JSONL_QUEUE_SIZE = 1000;
+const JSONL_DRAIN_BATCH_LIMIT = 64;
+
 export class StrategyStore {
+  public readonly dbPath: string;
   public readonly db: DatabaseSync;
   public readonly flatPayoutPrimary: number;
   private readonly jsonlDir: string | null;
-  private readonly jsonlChains = new Map<string, Promise<void>>();
+  private readonly maxJsonlQueueSize: number;
+  private readonly appendFileFn: (
+    path: string,
+    data: string,
+    encoding: BufferEncoding,
+  ) => Promise<void>;
+  private readonly rateLogger: RateLimitedLogger;
+  private readonly jsonlQueue: Array<{ filePath: string; line: string }> = [];
+  private jsonlHead = 0;
+  private jsonlDrainPromise: Promise<void> | null = null;
+  private jsonlDroppedCount = 0;
+  private jsonlWriteErrorCount = 0;
   private pendingSyncBucket: MinuteSyncBucket | null = null;
 
   // Cached prepared statements (P2-1)
@@ -321,11 +369,11 @@ export class StrategyStore {
   private stmtUpsertSync1m!: StatementSync;
   private stmtUpsertLiveState!: StatementSync;
   private stmtSaveDailyParams!: StatementSync;
+  private stmtUpsertCheckpoint!: StatementSync;
+  private stmtLoadCheckpoint!: StatementSync;
 
-  constructor(
-    dbPath: string,
-    options?: { jsonlDir?: string | null; flatPayoutPrimary?: number },
-  ) {
+  constructor(dbPath: string, options?: StrategyStoreOptions) {
+    this.dbPath = dbPath;
     if (dbPath !== ':memory:') {
       mkdirSync(dirname(dbPath), { recursive: true });
     }
@@ -333,11 +381,19 @@ export class StrategyStore {
     if (this.jsonlDir) {
       mkdirSync(this.jsonlDir, { recursive: true });
     }
+    this.maxJsonlQueueSize = Math.max(1, options?.maxJsonlQueueSize ?? DEFAULT_MAX_JSONL_QUEUE_SIZE);
+    this.appendFileFn = options?.appendFileFn ?? ((p, data, enc) => appendFile(p, data, enc));
+    this.rateLogger = new RateLimitedLogger({
+      intervalMs: options?.jsonlWarnIntervalMs ?? 60_000,
+      sink: options?.logger,
+    });
     this.flatPayoutPrimary =
       options?.flatPayoutPrimary ?? STRATEGY_SPEC_V2_1.execution.flatPayoutPrimaryDefault;
 
     this.db = new DatabaseSync(dbPath);
-    this.db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
+    this.db.exec(
+      `PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA journal_size_limit = ${DEFAULT_JOURNAL_SIZE_LIMIT_BYTES};`,
+    );
     this.initSchema();
     this.migrateSchema();
     this.prepareStatements();
@@ -352,7 +408,9 @@ export class StrategyStore {
         started_at_ms INTEGER NOT NULL,
         symbol TEXT NOT NULL,
         mode TEXT NOT NULL,
-        flat_payout_primary REAL NOT NULL
+        flat_payout_primary REAL NOT NULL,
+        vol_restored_from_checkpoint INTEGER NOT NULL DEFAULT 0,
+        checkpoint_gap_sec REAL
       );
 
       CREATE TABLE IF NOT EXISTS rounds (
@@ -554,7 +612,17 @@ export class StrategyStore {
         ws_reconnect_count INTEGER NOT NULL DEFAULT 0,
         predict_ws_reconnects INTEGER NOT NULL DEFAULT 0,
         binance_ws_reconnects INTEGER NOT NULL DEFAULT 0,
-        oracle_mode TEXT
+        oracle_mode TEXT,
+        vol_restored_from_checkpoint INTEGER NOT NULL DEFAULT 0,
+        checkpoint_gap_sec REAL
+      );
+
+      CREATE TABLE IF NOT EXISTS engine_state_checkpoint (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        saved_at_ms INTEGER NOT NULL,
+        symbol TEXT NOT NULL,
+        vol_state_json TEXT NOT NULL,
+        basis_state_json TEXT NOT NULL
       );
 
       CREATE TABLE IF NOT EXISTS daily_params (
@@ -602,6 +670,14 @@ export class StrategyStore {
       }
     };
 
+    ensureColumns('runs', [
+      ['vol_restored_from_checkpoint', 'INTEGER NOT NULL DEFAULT 0'],
+      ['checkpoint_gap_sec', 'REAL'],
+    ]);
+    ensureColumns('live_state', [
+      ['vol_restored_from_checkpoint', 'INTEGER NOT NULL DEFAULT 0'],
+      ['checkpoint_gap_sec', 'REAL'],
+    ]);
     ensureColumns('rounds', [
       ['is_removal_locked', 'INTEGER'],
       ['settlement_basis_residual_bps', 'REAL'],
@@ -637,8 +713,10 @@ export class StrategyStore {
 
   private prepareStatements(): void {
     this.stmtRecordRun = this.db.prepare(`
-      INSERT OR REPLACE INTO runs (run_id, spec_version, spec_hash, started_at_ms, symbol, mode, flat_payout_primary)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
+      INSERT OR REPLACE INTO runs (
+        run_id, spec_version, spec_hash, started_at_ms, symbol, mode,
+        flat_payout_primary, vol_restored_from_checkpoint, checkpoint_gap_sec
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
     this.stmtUpsertRound = this.db.prepare(`
@@ -679,7 +757,7 @@ export class StrategyStore {
     `);
 
     this.stmtInsertSig = this.db.prepare(`
-      INSERT OR REPLACE INTO trade_signals (
+      INSERT OR IGNORE INTO trade_signals (
         signal_id, round_id, market_id, utc_day, track, is_primary, excluded,
         exclusion_reasons_json, boundary_basis_warn, momentum_tagged, momentum_blocked,
         spot_ret_10s, spot_ret_30s, edge_threshold, latency_ms, bump_delay_ms,
@@ -740,7 +818,8 @@ export class StrategyStore {
         sigma_fast, sigma_slow, sigma_eff,
         basis_ewma_bps, basis_dev_bps, perp_spot_spread_bps,
         cold_start, cold_start_minutes, breaker_flags_json,
-        ws_reconnect_count, predict_ws_reconnects, binance_ws_reconnects, oracle_mode
+        ws_reconnect_count, predict_ws_reconnects, binance_ws_reconnects, oracle_mode,
+        vol_restored_from_checkpoint, checkpoint_gap_sec
       ) VALUES (
         1, ?, ?,
         ?, ?, ?, ?, ?, ?,
@@ -749,7 +828,8 @@ export class StrategyStore {
         ?, ?, ?,
         ?, ?, ?,
         ?, ?, ?,
-        ?, ?, ?, ?
+        ?, ?, ?, ?,
+        ?, ?
       )
     `);
 
@@ -761,31 +841,141 @@ export class StrategyStore {
         momentum_tagged_n, momentum_diff_usd, train_rounds
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
+
+    this.stmtUpsertCheckpoint = this.db.prepare(`
+      INSERT OR REPLACE INTO engine_state_checkpoint (
+        id, saved_at_ms, symbol, vol_state_json, basis_state_json
+      ) VALUES (1, ?, ?, ?, ?)
+    `);
+
+    this.stmtLoadCheckpoint = this.db.prepare(`
+      SELECT saved_at_ms, symbol, vol_state_json, basis_state_json
+      FROM engine_state_checkpoint
+      WHERE id = 1
+    `);
   }
 
   /**
-   * Async non-blocking serialized JSONL append (P2-1).
+   * Run a SQLite WAL checkpoint (`PASSIVE` by default so readers/writers never block).
    */
-  private appendJsonlAsync(streamName: 'calibration_snapshots' | 'trade_signals', record: unknown): void {
+  public checkpointWal(mode: 'PASSIVE' | 'TRUNCATE' = 'PASSIVE'): {
+    busy: number;
+    log: number;
+    checkpointed: number;
+  } {
+    if (this.dbPath === ':memory:') {
+      return { busy: 0, log: 0, checkpointed: 0 };
+    }
+    const row = this.db.prepare(`PRAGMA wal_checkpoint(${mode})`).get() as
+      | { busy?: number; log?: number; checkpointed?: number }
+      | undefined;
+    return {
+      busy: Number(row?.busy ?? 0),
+      log: Number(row?.log ?? 0),
+      checkpointed: Number(row?.checkpointed ?? 0),
+    };
+  }
+
+  public getWalSizeBytes(): number {
+    if (this.dbPath === ':memory:') return 0;
+    try {
+      return statSync(`${this.dbPath}-wal`).size;
+    } catch {
+      return 0;
+    }
+  }
+
+  public getJsonlStats(): JsonlStats {
+    return {
+      queueLength: this.jsonlQueue.length - this.jsonlHead,
+      maxQueueSize: this.maxJsonlQueueSize,
+      droppedCount: this.jsonlDroppedCount,
+      writeErrorCount: this.jsonlWriteErrorCount,
+    };
+  }
+
+  /**
+   * Async non-blocking UTC-day-rotated JSONL append with bounded queue (default 1000).
+   * Drops on overflow with rate-limited warning and logs disk write errors instead of swallowing.
+   */
+  private appendJsonlAsync(
+    streamName: 'calibration_snapshots' | 'trade_signals',
+    utcDay: string,
+    record: unknown,
+  ): void {
     if (!this.jsonlDir) return;
-    const filePath = join(this.jsonlDir, `${streamName}.jsonl`);
+    const pendingCount = this.jsonlQueue.length - this.jsonlHead;
+    if (pendingCount >= this.maxJsonlQueueSize) {
+      this.jsonlDroppedCount++;
+      this.rateLogger.warn(
+        'JSONL_OVERFLOW',
+        `[JSONL] Pending write queue full (${pendingCount}/${this.maxJsonlQueueSize}); dropping ${streamName} record (totalDropped=${this.jsonlDroppedCount})`,
+      );
+      return;
+    }
+    const dayTag = /^\d{4}-\d{2}-\d{2}$/.test(utcDay) ? utcDay : toUtcDay(Date.now());
+    const filePath = join(this.jsonlDir, `${streamName}_${dayTag}.jsonl`);
     const line = `${JSON.stringify(record)}\n`;
-    const prev = this.jsonlChains.get(streamName) ?? Promise.resolve();
-    const next = prev
-      .then(() => appendFile(filePath, line, 'utf8'))
-      .catch(() => {
-        // Swallow async disk error to keep hot event loop alive
-      });
-    this.jsonlChains.set(streamName, next);
-    void next.then(() => {
-      if (this.jsonlChains.get(streamName) === next) {
-        this.jsonlChains.delete(streamName);
+    this.jsonlQueue.push({ filePath, line });
+    this.scheduleJsonlDrain();
+  }
+
+  private scheduleJsonlDrain(): void {
+    if (this.jsonlDrainPromise !== null) return;
+    this.jsonlDrainPromise = this.drainJsonlQueue().finally(() => {
+      this.jsonlDrainPromise = null;
+      if (this.jsonlQueue.length > this.jsonlHead) {
+        this.scheduleJsonlDrain();
       }
     });
   }
 
+  private async drainJsonlQueue(): Promise<void> {
+    while (this.jsonlHead < this.jsonlQueue.length) {
+      const first = this.jsonlQueue[this.jsonlHead]!;
+      const targetPath = first.filePath;
+      let chunk = first.line;
+      this.jsonlHead++;
+
+      let count = 1;
+      while (
+        count < JSONL_DRAIN_BATCH_LIMIT &&
+        this.jsonlHead < this.jsonlQueue.length &&
+        this.jsonlQueue[this.jsonlHead]!.filePath === targetPath
+      ) {
+        chunk += this.jsonlQueue[this.jsonlHead]!.line;
+        this.jsonlHead++;
+        count++;
+      }
+
+      if (this.jsonlHead >= this.jsonlQueue.length) {
+        this.jsonlQueue.length = 0;
+        this.jsonlHead = 0;
+      } else if (this.jsonlHead >= 256 && this.jsonlHead * 2 >= this.jsonlQueue.length) {
+        this.jsonlQueue.splice(0, this.jsonlHead);
+        this.jsonlHead = 0;
+      }
+
+      try {
+        await this.appendFileFn(targetPath, chunk, 'utf8');
+      } catch (err) {
+        this.jsonlWriteErrorCount++;
+        const msg = err instanceof Error ? err.message : String(err);
+        this.rateLogger.warn(
+          'JSONL_WRITE_ERR',
+          `[JSONL] Write failed for ${targetPath}: ${msg} (totalErrors=${this.jsonlWriteErrorCount})`,
+        );
+      }
+    }
+  }
+
   public async flushJsonl(): Promise<void> {
-    await Promise.all([...this.jsonlChains.values()]);
+    while (this.jsonlDrainPromise !== null || this.jsonlHead < this.jsonlQueue.length) {
+      if (this.jsonlDrainPromise === null) {
+        this.scheduleJsonlDrain();
+      }
+      await this.jsonlDrainPromise;
+    }
   }
 
   public recordRun(
@@ -793,6 +983,7 @@ export class StrategyStore {
     symbol: string,
     mode: 'LIVE_PAPER' | 'SIM',
     startedAtMs: number,
+    checkpointMeta?: { volRestoredFromCheckpoint?: boolean; checkpointGapSec?: number | null },
   ): void {
     this.stmtRecordRun.run(
       runId,
@@ -802,6 +993,8 @@ export class StrategyStore {
       symbol,
       mode,
       this.flatPayoutPrimary,
+      checkpointMeta?.volRestoredFromCheckpoint ? 1 : 0,
+      checkpointMeta?.checkpointGapSec ?? null,
     );
   }
 
@@ -861,11 +1054,13 @@ export class StrategyStore {
       state.predictWsReconnects,
       state.binanceWsReconnects,
       state.oracleMode,
+      state.volRestoredFromCheckpoint ? 1 : 0,
+      state.checkpointGapSec ?? null,
     );
   }
 
   public insertCalibrationSnapshot(snap: CalibrationSnapshotRecord): void {
-    this.stmtInsertCal.run(
+    const res = this.stmtInsertCal.run(
       snap.roundId,
       snap.marketId,
       snap.utcDay,
@@ -923,11 +1118,18 @@ export class StrategyStore {
       snap.binanceTickAgeMs,
       JSON.stringify(snap.breakerFlags),
     );
-    this.appendJsonlAsync('calibration_snapshots', snap);
+    if (Number(res.changes) > 0) {
+      this.appendJsonlAsync('calibration_snapshots', snap.utcDay, snap);
+    }
   }
 
-  public insertTradeSignal(sig: TradeSignalRecord): void {
-    this.stmtInsertSig.run(
+  /**
+   * Insert a trade signal with `INSERT OR IGNORE` (never overwrites existing signal on restart).
+   * Returns `true` if a new row was inserted, `false` if a signal with the same deterministic
+   * `signalId` already existed.
+   */
+  public insertTradeSignal(sig: TradeSignalRecord): boolean {
+    const res = this.stmtInsertSig.run(
       sig.signalId,
       sig.roundId,
       sig.marketId,
@@ -961,7 +1163,84 @@ export class StrategyStore {
       sig.deltaLogit,
       sig.syncLagMs,
     );
-    this.appendJsonlAsync('trade_signals', sig);
+    const inserted = Number(res.changes) > 0;
+    if (inserted) {
+      this.appendJsonlAsync('trade_signals', sig.utcDay, sig);
+    }
+    return inserted;
+  }
+
+  /**
+   * Load recent round signal tracks & exclusion signatures from SQLite so TriggerEngine
+   * can restore `roundLocks` on restart without duplicating or overwriting same-round signals.
+   */
+  public getRecentRoundSignalLocks(limitRounds = 288): RoundSignalLockRow[] {
+    const rows = this.db
+      .prepare(
+        `SELECT round_id, track, exclusion_reasons_json
+         FROM trade_signals
+         WHERE round_id IN (
+           SELECT round_id FROM (
+             SELECT round_id, MAX(t0_ms) AS last_t0
+             FROM trade_signals
+             GROUP BY round_id
+             ORDER BY last_t0 DESC
+             LIMIT ?
+           )
+         )
+         ORDER BY t0_ms ASC`,
+      )
+      .all(limitRounds) as Array<{
+      round_id: string;
+      track: SignalTrack;
+      exclusion_reasons_json: string;
+    }>;
+
+    return rows.map((r) => {
+      let exclusionReasons: string[] = [];
+      try {
+        const parsed = JSON.parse(String(r.exclusion_reasons_json)) as unknown;
+        if (Array.isArray(parsed)) {
+          exclusionReasons = parsed.map((x) => String(x));
+        }
+      } catch {
+        exclusionReasons = [];
+      }
+      return {
+        roundId: String(r.round_id),
+        track: String(r.track) as SignalTrack,
+        exclusionReasons,
+      };
+    });
+  }
+
+  public saveEngineStateCheckpoint(record: EngineStateCheckpointRecord): void {
+    this.stmtUpsertCheckpoint.run(
+      record.savedAtMs,
+      record.symbol,
+      record.volStateJson,
+      record.basisStateJson,
+    );
+  }
+
+  public loadEngineStateCheckpoint(symbol?: string): EngineStateCheckpointRecord | null {
+    const row = this.stmtLoadCheckpoint.get() as
+      | {
+          saved_at_ms: number;
+          symbol: string;
+          vol_state_json: string;
+          basis_state_json: string;
+        }
+      | undefined;
+    if (!row) return null;
+    const savedSymbol = String(row.symbol);
+    if (symbol && savedSymbol !== symbol) return null;
+    return {
+      savedAtMs: Number(row.saved_at_ms),
+      symbol: savedSymbol,
+      volStateJson: String(row.vol_state_json),
+      basisStateJson: String(row.basis_state_json),
+    };
   }
 
   public updateTradeFill(fill: FillUpdate): void {

@@ -1,9 +1,10 @@
 import { STRATEGY_SPEC_V2_1 } from '../config/specV21.ts';
-import { BasisEstimator } from '../math/basis.ts';
+import { BasisEstimator, type BasisCheckpointState } from '../math/basis.ts';
 import {
   computeEntryCost0,
   simulateIocFill,
   type DualSideBook,
+  type OrderLevel,
   type RoundOutcome,
   type Side,
 } from '../math/orderbook.ts';
@@ -12,13 +13,18 @@ import {
   createPriorFusionParams,
   type FusionParams,
 } from '../math/probability.ts';
-import { SpotVolatilityEngine, type SpotTick } from '../math/volatility.ts';
+import {
+  SpotVolatilityEngine,
+  type SpotTick,
+  type VolatilityCheckpointState,
+} from '../math/volatility.ts';
 import {
   StrategyStore,
   toUtcDay,
   type RoundRecord,
   type TradeSignalRecord,
 } from '../storage/store.ts';
+import { RateLimitedLogger, type LogSink } from './paperGuards.ts';
 import { rememberRound } from './recentRounds.ts';
 import { TriggerEngine, type OracleMode } from './trigger.ts';
 
@@ -57,6 +63,18 @@ interface PendingExecution {
 }
 
 const PAPER_BOOK_LOOKBACK_MS = 30_000;
+const DEFAULT_MAX_BOOK_FRAMES = 2_000;
+const DEFAULT_MAX_HISTORY_ASK_LEVELS = 10;
+const DEFAULT_MAX_SPOT_TICKS = 12_000;
+const DEFAULT_PERP_STALE_TIMEOUT_MS = 30_000;
+const DEFAULT_CHECKPOINT_INTERVAL_MS = 30_000;
+const DEFAULT_CHECKPOINT_MAX_GAP_SEC = 30;
+const EMPTY_LEVELS: readonly OrderLevel[] = Object.freeze([]);
+
+interface BookSeries {
+  frames: DualSideBook[];
+  head: number;
+}
 
 /**
  * Rolling timestamped WS L2 orderbook history per market for exact t0 + delayMs,
@@ -64,32 +82,87 @@ const PAPER_BOOK_LOOKBACK_MS = 30_000;
  *
  * P1-6 invariant: NEVER leaks future state! Returns `null` if no snapshot exists with
  * `localRecvMs <= targetMs` (NEVER falls back to `arr[0]`).
+ *
+ * Memory hardening:
+ * - Hard per-market cap (`maxFrames`, default 2000) with head-index batch compaction (no O(n) shift loops).
+ * - Trims unused deep bid levels and excess ask levels from stored historical frames while preserving
+ *   all scalar BBO/mid/spread/depth metrics and top-10 asks needed for IOC fill & L2 shadows.
  */
 export class OrderbookHistoryBuffer {
   private readonly retentionMs: number;
-  private readonly books = new Map<string, DualSideBook[]>();
+  private readonly maxFrames: number;
+  private readonly maxAskLevels: number;
+  private readonly books = new Map<string, BookSeries>();
 
-  constructor(retentionMs = 180_000) {
+  constructor(
+    retentionMs = 180_000,
+    maxFrames = DEFAULT_MAX_BOOK_FRAMES,
+    maxAskLevels = DEFAULT_MAX_HISTORY_ASK_LEVELS,
+  ) {
     this.retentionMs = retentionMs;
+    this.maxFrames = Math.max(2, maxFrames);
+    this.maxAskLevels = Math.max(5, maxAskLevels);
+  }
+
+  private compactBookForHistory(book: DualSideBook): DualSideBook {
+    const upAsks =
+      book.up.asks.length > this.maxAskLevels
+        ? book.up.asks.slice(0, this.maxAskLevels)
+        : book.up.asks;
+    const downAsks =
+      book.down.asks.length > this.maxAskLevels
+        ? book.down.asks.slice(0, this.maxAskLevels)
+        : book.down.asks;
+    return {
+      marketId: book.marketId,
+      version: book.version,
+      updateTimestampMs: book.updateTimestampMs,
+      localRecvMs: book.localRecvMs,
+      up: {
+        ...book.up,
+        asks: upAsks,
+        bids: EMPTY_LEVELS,
+      },
+      down: {
+        ...book.down,
+        asks: downAsks,
+        bids: EMPTY_LEVELS,
+      },
+      mUStar: book.mUStar,
+      mDStar: book.mDStar,
+      pendingComparison: null,
+    };
   }
 
   public push(book: DualSideBook): void {
-    let arr = this.books.get(book.marketId);
-    if (!arr) {
-      arr = [];
-      this.books.set(book.marketId, arr);
+    let series = this.books.get(book.marketId);
+    if (!series) {
+      series = { frames: [], head: 0 };
+      this.books.set(book.marketId, series);
     }
-    arr.push(book);
+    const { frames } = series;
+    frames.push(this.compactBookForHistory(book));
+
     const cutoff = book.localRecvMs - this.retentionMs;
-    while (arr.length > 2 && arr[0]!.localRecvMs < cutoff) {
-      arr.shift();
+    while (frames.length - series.head > 2 && frames[series.head]!.localRecvMs < cutoff) {
+      series.head++;
+    }
+    if (frames.length - series.head > this.maxFrames) {
+      series.head = frames.length - this.maxFrames;
+    }
+    if (
+      series.head >= 128 &&
+      (series.head * 2 >= frames.length || frames.length > this.maxFrames + 128)
+    ) {
+      frames.splice(0, series.head);
+      series.head = 0;
     }
   }
 
   public getLatest(marketId: string): DualSideBook | null {
-    const arr = this.books.get(marketId);
-    if (!arr || arr.length === 0) return null;
-    return arr[arr.length - 1]!;
+    const series = this.books.get(marketId);
+    if (!series || series.frames.length <= series.head) return null;
+    return series.frames[series.frames.length - 1]!;
   }
 
   /**
@@ -97,14 +170,14 @@ export class OrderbookHistoryBuffer {
    * Returns `null` if no snapshot <= targetMs exists (zero future leakage!).
    */
   public getSnapshotAt(marketId: string, targetMs: number): DualSideBook | null {
-    const arr = this.books.get(marketId);
-    if (!arr || arr.length === 0) return null;
-    const best = this.findSnapshotIndex(arr, targetMs);
-    return best >= 0 ? arr[best]! : null;
+    const series = this.books.get(marketId);
+    if (!series || series.frames.length <= series.head) return null;
+    const best = this.findSnapshotIndex(series.frames, series.head, targetMs);
+    return best >= series.head ? series.frames[best]! : null;
   }
 
-  private findSnapshotIndex(arr: DualSideBook[], targetMs: number): number {
-    let lo = 0;
+  private findSnapshotIndex(arr: DualSideBook[], startIdx: number, targetMs: number): number {
+    let lo = startIdx;
     let hi = arr.length - 1;
     let best = -1;
     while (lo <= hi) {
@@ -132,16 +205,22 @@ export class OrderbookHistoryBuffer {
   }
 
   public trimBefore(marketId: string, cutoffMs: number): void {
-    const frames = this.books.get(marketId);
-    if (!frames) return;
+    const series = this.books.get(marketId);
+    if (!series) return;
     // Keep the as-of snapshot at the cutoff even when the stream was quiet.
-    const keepFrom = this.findSnapshotIndex(frames, cutoffMs);
-    if (keepFrom > 0) frames.splice(0, keepFrom);
+    const keepFrom = this.findSnapshotIndex(series.frames, series.head, cutoffMs);
+    const dropCount = keepFrom > series.head ? keepFrom : series.head;
+    if (dropCount > 0) {
+      series.frames.splice(0, dropCount);
+      series.head = 0;
+    }
   }
 
   public getStats(): { marketCount: number; frameCount: number } {
     let frameCount = 0;
-    for (const frames of this.books.values()) frameCount += frames.length;
+    for (const series of this.books.values()) {
+      frameCount += series.frames.length - series.head;
+    }
     return { marketCount: this.books.size, frameCount };
   }
 }
@@ -153,28 +232,52 @@ export class OrderbookHistoryBuffer {
  * Invariants:
  * - Zero future leakage: only considers ticks with `localRecvMs <= targetMs`.
  * - Never impersonates with trigger-time price: strictly requires `localRecvMs > afterMsExclusive`.
- * - Bounded memory via rolling retention pruning.
+ * - Hard upper bound (`maxTicks`, default 12000) with head-index batch compaction (no O(n) shift loops).
  */
 export class SpotHistoryBuffer {
   private readonly retentionMs: number;
+  private readonly maxTicks: number;
   private readonly ticks: Array<{ localRecvMs: number; price: number }> = [];
+  private head = 0;
 
-  constructor(retentionMs = 60_000) {
+  constructor(retentionMs = 60_000, maxTicks = DEFAULT_MAX_SPOT_TICKS) {
     this.retentionMs = retentionMs;
+    this.maxTicks = Math.max(2, maxTicks);
   }
 
   public push(localRecvMs: number, price: number): void {
     if (!Number.isFinite(localRecvMs) || !Number.isFinite(price) || price <= 0) return;
-    if (this.ticks.length === 0 || localRecvMs >= this.ticks[this.ticks.length - 1]!.localRecvMs) {
+    if (
+      this.ticks.length === this.head ||
+      localRecvMs >= this.ticks[this.ticks.length - 1]!.localRecvMs
+    ) {
       this.ticks.push({ localRecvMs, price });
+    } else if (
+      localRecvMs < this.ticks[this.head]!.localRecvMs &&
+      this.ticks.length - this.head >= this.maxTicks
+    ) {
+      return;
     } else {
       let idx = this.ticks.length - 1;
-      while (idx > 0 && this.ticks[idx - 1]!.localRecvMs > localRecvMs) idx--;
+      while (idx > this.head && this.ticks[idx - 1]!.localRecvMs > localRecvMs) idx--;
       this.ticks.splice(idx, 0, { localRecvMs, price });
     }
     const cutoff = this.ticks[this.ticks.length - 1]!.localRecvMs - this.retentionMs;
-    while (this.ticks.length > 2 && this.ticks[0]!.localRecvMs < cutoff) {
-      this.ticks.shift();
+    while (
+      this.ticks.length - this.head > 2 &&
+      this.ticks[this.head]!.localRecvMs < cutoff
+    ) {
+      this.head++;
+    }
+    if (this.ticks.length - this.head > this.maxTicks) {
+      this.head = this.ticks.length - this.maxTicks;
+    }
+    if (
+      this.head >= 256 &&
+      (this.head * 2 >= this.ticks.length || this.head >= 1024)
+    ) {
+      this.ticks.splice(0, this.head);
+      this.head = 0;
     }
   }
 
@@ -183,8 +286,8 @@ export class SpotHistoryBuffer {
    * Returns `null` if no fresh post-trigger tick exists (NEVER falls back to trigger-time spot price).
    */
   public getLatestInRange(afterMsExclusive: number, upToMsInclusive: number): number | null {
-    if (this.ticks.length === 0 || upToMsInclusive <= afterMsExclusive) return null;
-    let lo = 0;
+    if (this.ticks.length <= this.head || upToMsInclusive <= afterMsExclusive) return null;
+    let lo = this.head;
     let hi = this.ticks.length - 1;
     let best = -1;
     while (lo <= hi) {
@@ -196,9 +299,13 @@ export class SpotHistoryBuffer {
         hi = mid - 1;
       }
     }
-    if (best < 0) return null;
+    if (best < this.head) return null;
     const hit = this.ticks[best]!;
     return hit.localRecvMs > afterMsExclusive ? hit.price : null;
+  }
+
+  public getStats(): { tickCount: number } {
+    return { tickCount: this.ticks.length - this.head };
   }
 }
 
@@ -225,17 +332,28 @@ export class PaperTradingEngine {
   private readonly flatPayoutPrimary: number;
   private readonly persistLiveState: boolean;
   private readonly processStartedAtMs: number;
+  private readonly symbol: string;
+  private readonly enableCheckpointing: boolean;
+  private readonly checkpointIntervalMs: number;
+  private readonly checkpointMaxGapSec: number;
+  private readonly perpStaleTimeoutMs: number;
+  private readonly rateLogger: RateLimitedLogger;
   private readonly hooks: PaperEngineHooks;
 
   private activeRound: ActiveRoundContext | null = null;
   private oracleMode: OracleMode = 'LIVE_STREAM';
   private lastPerpPrice: number | null = null;
+  private lastPerpRecvMs: number | null = null;
   private lastSpotRecvMs: number | null = null;
   private binanceClockOffsetMs: number | null = null;
   private predictClockOffsetMs: number | null = null;
   private predictWsReconnects = 0;
   private binanceWsReconnects = 0;
   private lastUtcDay: string | null = null;
+  private lastCheckpointSavedMs: number | null = null;
+
+  public readonly volRestoredFromCheckpoint: boolean;
+  public readonly checkpointGapSec: number | null;
 
   private fusionParams: FusionParams = createPriorFusionParams();
   private activeSyncGateMs: number = STRATEGY_SPEC_V2_1.trigger.syncGateHardCapMs;
@@ -251,6 +369,13 @@ export class PaperTradingEngine {
       oracleMode?: OracleMode;
       persistLiveState?: boolean;
       processStartedAtMs?: number;
+      nowMs?: number;
+      symbol?: string;
+      enableCheckpointing?: boolean;
+      checkpointIntervalMs?: number;
+      checkpointMaxGapSec?: number;
+      perpStaleTimeoutMs?: number;
+      logger?: LogSink;
       hooks?: PaperEngineHooks;
     },
   ) {
@@ -258,7 +383,14 @@ export class PaperTradingEngine {
     this.flatPayoutPrimary = options?.flatPayoutPrimary ?? store.flatPayoutPrimary;
     this.oracleMode = options?.oracleMode ?? 'LIVE_STREAM';
     this.persistLiveState = options?.persistLiveState ?? true;
-    this.processStartedAtMs = options?.processStartedAtMs ?? Date.now();
+    const startupNowMs = options?.nowMs ?? options?.processStartedAtMs ?? Date.now();
+    this.processStartedAtMs = options?.processStartedAtMs ?? startupNowMs;
+    this.symbol = (options?.symbol ?? 'BTCUSDT').toUpperCase();
+    this.enableCheckpointing = options?.enableCheckpointing ?? this.persistLiveState;
+    this.checkpointIntervalMs = options?.checkpointIntervalMs ?? DEFAULT_CHECKPOINT_INTERVAL_MS;
+    this.checkpointMaxGapSec = options?.checkpointMaxGapSec ?? DEFAULT_CHECKPOINT_MAX_GAP_SEC;
+    this.perpStaleTimeoutMs = options?.perpStaleTimeoutMs ?? DEFAULT_PERP_STALE_TIMEOUT_MS;
+    this.rateLogger = new RateLimitedLogger({ intervalMs: 60_000, sink: options?.logger });
     this.hooks = options?.hooks ?? {};
 
     const saved = this.store.getLatestDailyParams();
@@ -268,6 +400,66 @@ export class PaperTradingEngine {
       this.momentumFirewallEnabled = saved.momentumFirewallEnabled;
       this.lastUtcDay = saved.utcDay;
     }
+
+    // Restore recent round locks from SQLite so mid-round restarts never duplicate/overwrite signals
+    this.trigger.restoreRoundLocks(this.store.getRecentRoundSignalLocks());
+
+    // Restore volatility & basis state when short-restart gap <= 30s; otherwise full 60m cold start
+    let restored = false;
+    let gapSec: number | null = null;
+    if (this.enableCheckpointing) {
+      const cp = this.store.loadEngineStateCheckpoint(this.symbol);
+      if (cp) {
+        gapSec = (startupNowMs - cp.savedAtMs) / 1000;
+        if (gapSec >= 0 && gapSec <= this.checkpointMaxGapSec) {
+          try {
+            const volState = JSON.parse(cp.volStateJson) as VolatilityCheckpointState;
+            const basisState = JSON.parse(cp.basisStateJson) as BasisCheckpointState;
+            const volOk = this.volatility.restoreCheckpoint(volState, startupNowMs);
+            if (volOk) {
+              this.basis.restoreCheckpoint(basisState);
+              restored = true;
+              this.lastCheckpointSavedMs = cp.savedAtMs;
+            }
+          } catch (err) {
+            this.rateLogger.warn(
+              'CHECKPOINT_RESTORE',
+              `[CHECKPOINT] Failed to parse saved checkpoint; falling back to full cold start: ${err instanceof Error ? err.message : String(err)}`,
+              startupNowMs,
+            );
+          }
+        }
+      }
+    }
+    this.volRestoredFromCheckpoint = restored;
+    this.checkpointGapSec = gapSec;
+  }
+
+  public saveStateCheckpoint(nowMs: number): boolean {
+    if (this.volatility.getSnapshot().validSeconds === 0) return false;
+    this.store.saveEngineStateCheckpoint({
+      savedAtMs: nowMs,
+      symbol: this.symbol,
+      volStateJson: JSON.stringify(this.volatility.exportCheckpoint()),
+      basisStateJson: JSON.stringify(this.basis.exportCheckpoint()),
+    });
+    this.lastCheckpointSavedMs = nowMs;
+    return true;
+  }
+
+  public getEffectivePerpState(nowMs: number): {
+    perpPrice: number | null;
+    perpStale: boolean;
+    perpAgeMs: number | null;
+  } {
+    if (this.lastPerpPrice === null || this.lastPerpRecvMs === null) {
+      return { perpPrice: null, perpStale: false, perpAgeMs: null };
+    }
+    const ageMs = nowMs - this.lastPerpRecvMs;
+    if (ageMs > this.perpStaleTimeoutMs) {
+      return { perpPrice: null, perpStale: true, perpAgeMs: ageMs };
+    }
+    return { perpPrice: this.lastPerpPrice, perpStale: false, perpAgeMs: Math.max(0, ageMs) };
   }
 
   public setOracleMode(mode: OracleMode): void {
@@ -302,9 +494,10 @@ export class PaperTradingEngine {
     const basisState = this.basis.getState();
     const spotPrice = vol.lastSpotPrice;
     const st = spotPrice !== null ? this.basis.estimateSt(spotPrice) : null;
+    const { perpPrice, perpStale } = this.getEffectivePerpState(nowMs);
     const breakers =
       spotPrice !== null
-        ? this.basis.evaluateBreakers(spotPrice, this.lastPerpPrice)
+        ? this.basis.evaluateBreakers(spotPrice, perpPrice)
         : null;
 
     const breakerFlags: string[] = [];
@@ -316,6 +509,7 @@ export class PaperTradingEngine {
       );
     }
     if (breakers?.perpSpotTripped) breakerFlags.push('PERP_SPOT_SPREAD_BREAKER');
+    if (perpStale) breakerFlags.push('PERP_FEED_STALE');
     if (vol.coldStart) breakerFlags.push('COLD_START');
 
     const remainingSec = round ? Math.max(0, (round.endsAtMs - nowMs) / 1000) : null;
@@ -353,6 +547,8 @@ export class PaperTradingEngine {
       predictWsReconnects: this.predictWsReconnects,
       binanceWsReconnects: this.binanceWsReconnects,
       oracleMode: this.oracleMode,
+      volRestoredFromCheckpoint: this.volRestoredFromCheckpoint,
+      checkpointGapSec: this.checkpointGapSec,
     });
   }
 
@@ -419,9 +615,10 @@ export class PaperTradingEngine {
     return accepted;
   }
 
-  public onPerpPrice(price: number): void {
+  public onPerpPrice(price: number, localRecvMs?: number): void {
     if (Number.isFinite(price) && price > 0) {
       this.lastPerpPrice = price;
+      this.lastPerpRecvMs = localRecvMs ?? this.lastSpotRecvMs ?? Date.now();
     }
   }
 
@@ -527,12 +724,26 @@ export class PaperTradingEngine {
     const pendingMarketIds = new Set(this.pendingExecutions.map((p) => p.signal.marketId));
     this.bookBuffer.retainMarkets(activeMarketId, pendingMarketIds);
     // Due targets were processed above. Future targets can still see the exact cutoff predecessor.
+    const trimCutoffMs = nowMs - PAPER_BOOK_LOOKBACK_MS;
     if (activeMarketId !== null) {
-      this.bookBuffer.trimBefore(activeMarketId, nowMs - PAPER_BOOK_LOOKBACK_MS);
+      this.bookBuffer.trimBefore(activeMarketId, trimCutoffMs);
+    }
+    for (const pendingMarketId of pendingMarketIds) {
+      if (pendingMarketId !== activeMarketId) {
+        this.bookBuffer.trimBefore(pendingMarketId, trimCutoffMs);
+      }
     }
 
     if (this.persistLiveState) {
       this.writeLiveStateSnapshot(nowMs);
+    }
+
+    if (
+      this.enableCheckpointing &&
+      (this.lastCheckpointSavedMs === null ||
+        nowMs - this.lastCheckpointSavedMs >= this.checkpointIntervalMs)
+    ) {
+      this.saveStateCheckpoint(nowMs);
     }
 
     if (!round) return;
@@ -560,7 +771,15 @@ export class PaperTradingEngine {
 
     const st = this.basis.estimateSt(vol.lastSpotPrice);
     const basisState = this.basis.getState();
-    const breakers = this.basis.evaluateBreakers(vol.lastSpotPrice, this.lastPerpPrice);
+    const { perpPrice, perpStale, perpAgeMs } = this.getEffectivePerpState(nowMs);
+    if (perpStale) {
+      this.rateLogger.warn(
+        'PERP_STALE',
+        `[PERP] Last perp price stale (${Math.round((perpAgeMs ?? 0) / 1000)}s > ${Math.round(this.perpStaleTimeoutMs / 1000)}s); treating perpPrice as null`,
+        nowMs,
+      );
+    }
+    const breakers = this.basis.evaluateBreakers(vol.lastSpotPrice, perpPrice);
     const feeRate = round.feeRateBps / 10000;
 
     const sync = this.computeSyncMetrics(nowMs, book);
@@ -613,6 +832,7 @@ export class PaperTradingEngine {
           );
         }
         if (breakers.perpSpotTripped) breakerFlags.push('PERP_SPOT_SPREAD_BREAKER');
+        if (perpStale) breakerFlags.push('PERP_FEED_STALE');
         if (vol.coldStart) breakerFlags.push('COLD_START');
 
         this.store.insertCalibrationSnapshot({
@@ -624,7 +844,7 @@ export class PaperTradingEngine {
           capturedAtMs: nowMs,
           s0: round.s0,
           spotPrice: vol.lastSpotPrice,
-          perpPrice: this.lastPerpPrice,
+          perpPrice,
           oraclePrice: basisState.lastOraclePrice,
           oracleTsMs: basisState.lastOracleTsMs,
           basisEwma: basisState.basisEwma,
@@ -699,7 +919,8 @@ export class PaperTradingEngine {
     });
 
     for (const sig of decision.emittedSignals) {
-      this.store.insertTradeSignal(sig);
+      const inserted = this.store.insertTradeSignal(sig);
+      if (!inserted) continue;
       const fillTargetMs = sig.t0Ms + sig.latencyMs;
       const bumpTargetMs = sig.t0Ms + (sig.bumpDelayMs ?? 0);
       this.pendingExecutions.push({

@@ -81,7 +81,7 @@ export function runSyntheticSimulation(
       { price: spotPrice, tsMs: nowMs, bid: spotPrice - 0.5, ask: spotPrice + 0.5 },
       nowMs,
     );
-    engine.onPerpPrice(spotPrice * (1 + 0.0001 * rng.nextGaussian()));
+    engine.onPerpPrice(spotPrice * (1 + 0.0001 * rng.nextGaussian()), nowMs);
 
     if (sec % 15 === 0) {
       oracleBasis = 0.9 * oracleBasis + 0.00003 * rng.nextGaussian();
@@ -169,7 +169,7 @@ export function runSyntheticSimulation(
 
         const perpDislocation =
           rIdx % 31 === 5 && sec >= 110 && sec <= 150 ? 0.0014 : 0.0001 * rng.nextGaussian();
-        engine.onPerpPrice(spotPrice * Math.exp(perpDislocation));
+        engine.onPerpPrice(spotPrice * Math.exp(perpDislocation), tsMs);
 
         if (sec % 15 === 0) {
           oracleBasis = 0.92 * oracleBasis + 0.00002 * rng.nextGaussian();

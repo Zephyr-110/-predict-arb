@@ -15,6 +15,7 @@
     "dashboard": "node src/scripts/dashboard.ts",
     "dashboard:build": "npm --prefix dashboard run build",
     "dashboard:dev": "npm --prefix dashboard run dev",
-    "test": "node --test tests/*.test.ts"
+    "test": "node --test tests/*.test.ts",
+    "test:soak": "node --expose-gc --test tests/soak/longRun.soak.ts tests/hardening.test.ts"
   }
 }

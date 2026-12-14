@@ -21,6 +21,15 @@ export interface BasisBreakerStatus {
   perpSpotSpreadBps: number | null;
 }
 
+export interface BasisCheckpointState {
+  basisEwma: number;
+  lastBasisObs: number;
+  lastBasisInnovation: number;
+  lastOraclePrice: number | null;
+  lastOracleTsMs: number | null;
+  updateCount: number;
+}
+
 /**
  * Oracle-to-Binance-Spot Basis EWMA & Circuit Breakers (Strategy v2.1).
  *
@@ -91,6 +100,46 @@ export class BasisEstimator {
 
   public estimateSt(spotPrice: number): number {
     return spotPrice * Math.exp(this.basisEwma);
+  }
+
+  public exportCheckpoint(): BasisCheckpointState {
+    return {
+      basisEwma: this.basisEwma,
+      lastBasisObs: this.lastBasisObs,
+      lastBasisInnovation: this.lastBasisInnovation,
+      lastOraclePrice: this.lastOraclePrice,
+      lastOracleTsMs: this.lastOracleTsMs,
+      updateCount: this.updateCount,
+    };
+  }
+
+  public restoreCheckpoint(state: BasisCheckpointState): boolean {
+    if (
+      !state ||
+      !Number.isFinite(state.basisEwma) ||
+      !Number.isFinite(state.lastBasisObs) ||
+      !Number.isFinite(state.lastBasisInnovation) ||
+      !Number.isInteger(state.updateCount) ||
+      state.updateCount < 0
+    ) {
+      return false;
+    }
+    if (
+      state.lastOraclePrice !== null &&
+      (!Number.isFinite(state.lastOraclePrice) || state.lastOraclePrice <= 0)
+    ) {
+      return false;
+    }
+    if (state.lastOracleTsMs !== null && !Number.isFinite(state.lastOracleTsMs)) {
+      return false;
+    }
+    this.basisEwma = state.basisEwma;
+    this.lastBasisObs = state.lastBasisObs;
+    this.lastBasisInnovation = state.lastBasisInnovation;
+    this.lastOraclePrice = state.lastOraclePrice;
+    this.lastOracleTsMs = state.lastOracleTsMs;
+    this.updateCount = state.updateCount;
+    return true;
   }
 
   public getState(): BasisState {

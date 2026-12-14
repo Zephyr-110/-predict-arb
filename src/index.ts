@@ -9,6 +9,7 @@ export * from './feeds/predictWs.ts';
 export * from './feeds/binanceWs.ts';
 export * from './feeds/oracleFeed.ts';
 export * from './storage/store.ts';
+export * from './engine/paperGuards.ts';
 export * from './engine/trigger.ts';
 export * from './engine/paperRunner.ts';
 export * from './engine/syntheticSim.ts';

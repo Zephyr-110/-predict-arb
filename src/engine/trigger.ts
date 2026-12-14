@@ -118,10 +118,45 @@ export class TriggerEngine {
   private readonly execCfg = STRATEGY_SPEC_V2_1.execution;
 
   private readonly roundLocks = new Map<string, RoundLocks>();
-  private signalSeq = 0;
 
   public resetRoundLocks(roundId: string): void {
     this.roundLocks.delete(roundId);
+  }
+
+  /**
+   * Restore per-round first-touch locks & excluded-reason signatures from SQLite on startup
+   * so mid-round restarts never emit duplicate or overwriting signals.
+   */
+  public restoreRoundLocks(
+    records: ReadonlyArray<{
+      roundId: string;
+      track: SignalTrack;
+      exclusionReasons: readonly string[];
+    }>,
+  ): void {
+    for (const r of records) {
+      let locks = this.roundLocks.get(r.roundId);
+      if (!locks) {
+        locks = { primary: false, shadow1Pct: false, shadow3Pct: false, excludedReasons: new Set() };
+        rememberRound(this.roundLocks, r.roundId, locks);
+      }
+      if (
+        r.track === 'PRIMARY_500MS' ||
+        r.track === 'SHADOW_LAT_0MS' ||
+        r.track === 'SHADOW_LAT_200MS' ||
+        r.track === 'SHADOW_LAT_800MS' ||
+        r.track === 'SHADOW_LAT_1500MS'
+      ) {
+        locks.primary = true;
+      } else if (r.track === 'SHADOW_EDGE_1PCT') {
+        locks.shadow1Pct = true;
+      } else if (r.track === 'SHADOW_EDGE_3PCT') {
+        locks.shadow3Pct = true;
+      } else if (r.track === 'SHADOW_EXCLUDED') {
+        const reasonKey = [...r.exclusionReasons].sort().join('|');
+        locks.excludedReasons.add(reasonKey);
+      }
+    }
   }
 
   public evaluate(input: TriggerEvalInput): TriggerDecision {
@@ -241,8 +276,12 @@ export class TriggerEngine {
       excluded: boolean;
       edgeThreshold: number;
       latencyMs: number;
+      reasonKey?: string;
     }): TradeSignalRecord => ({
-      signalId: `${input.roundId}_${opts.track}_${++this.signalSeq}`,
+      signalId:
+        opts.track === 'SHADOW_EXCLUDED' && opts.reasonKey !== undefined
+          ? `${input.roundId}_${opts.track}_${opts.reasonKey}`
+          : `${input.roundId}_${opts.track}`,
       roundId: input.roundId,
       marketId: input.marketId,
       utcDay,
@@ -330,6 +369,7 @@ export class TriggerEngine {
                 excluded: true,
                 edgeThreshold: this.cfg.primaryNetEdgeMin,
                 latencyMs: this.execCfg.primaryLatencyMs,
+                reasonKey,
               }),
             );
           }

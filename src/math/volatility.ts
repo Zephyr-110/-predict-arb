@@ -23,6 +23,16 @@ export interface VolatilitySnapshot {
   lastSpotTsMs: number | null;
 }
 
+export interface VolatilityCheckpointState {
+  oneSecBars: Array<[number, number]>;
+  ewmaVar10sRaw: number;
+  fastReturnCount: number;
+  slowSqReturns: number[];
+  lastProcessedSec: number | null;
+  lastAcceptedPrice: number | null;
+  lastAcceptedTsMs: number | null;
+}
+
 interface PendingOutlier {
   price: number;
   tsMs: number;
@@ -61,6 +71,7 @@ export class SpotVolatilityEngine {
   private ewmaVar10sRaw = 0;
   private fastReturnCount = 0;
   private readonly slowSqReturns: number[] = [];
+  private resetAnchorOnNextTick = false;
 
   constructor() {
     this.alpha10s =
@@ -146,6 +157,19 @@ export class SpotVolatilityEngine {
 
     this.lastAcceptedPrice = price;
     this.lastAcceptedTsMs = tsMs;
+
+    if (this.resetAnchorOnNextTick) {
+      // Short-restart restore semantics: reuse genuine-gap behavior — never bridge across restart.
+      this.resetAnchorOnNextTick = false;
+      this.oneSecBars.set(sec, price);
+      this.last10sAnchorSec = sec;
+      this.last10sAnchorPrice = price;
+      this.last1mAnchorSec = sec;
+      this.last1mAnchorPrice = price;
+      this.lastProcessedSec = sec;
+      this.pruneOldBars(sec);
+      return;
+    }
 
     if (prevSec === null) {
       this.oneSecBars.set(sec, price);
@@ -256,6 +280,106 @@ export class SpotVolatilityEngine {
       this.cfg.fastVarianceWeight * fast * fast + this.cfg.slowVarianceWeight * slow * slow,
     );
     return clip(blended, this.cfg.sigmaEffMin, this.cfg.sigmaEffMax);
+  }
+
+  public exportCheckpoint(): VolatilityCheckpointState {
+    return {
+      oneSecBars: [...this.oneSecBars.entries()],
+      ewmaVar10sRaw: this.ewmaVar10sRaw,
+      fastReturnCount: this.fastReturnCount,
+      slowSqReturns: [...this.slowSqReturns],
+      lastProcessedSec: this.lastProcessedSec,
+      lastAcceptedPrice: this.lastAcceptedPrice,
+      lastAcceptedTsMs: this.lastAcceptedTsMs,
+    };
+  }
+
+  /**
+   * Restore SpotVolatilityEngine state from a recent checkpoint (gap <= 30s).
+   * Resets 10s/1m return anchors and prevents bridging on the first post-restart tick,
+   * reusing the exact genuine-gap semantics of `acceptPrice`.
+   */
+  public restoreCheckpoint(state: VolatilityCheckpointState, nowMs: number): boolean {
+    if (
+      !state ||
+      !Array.isArray(state.oneSecBars) ||
+      !Array.isArray(state.slowSqReturns) ||
+      !Number.isFinite(state.ewmaVar10sRaw) ||
+      state.ewmaVar10sRaw < 0 ||
+      !Number.isInteger(state.fastReturnCount) ||
+      state.fastReturnCount < 0
+    ) {
+      return false;
+    }
+
+    const validBars: Array<[number, number]> = [];
+    for (const entry of state.oneSecBars) {
+      if (
+        Array.isArray(entry) &&
+        entry.length >= 2 &&
+        Number.isInteger(entry[0]) &&
+        Number.isFinite(entry[1]) &&
+        entry[1] > 0
+      ) {
+        validBars.push([entry[0], entry[1]]);
+      }
+    }
+    validBars.sort((a, b) => a[0] - b[0]);
+
+    const validSlow: number[] = [];
+    for (const v of state.slowSqReturns) {
+      if (Number.isFinite(v) && v >= 0) {
+        validSlow.push(v);
+      }
+    }
+    const trimmedSlow =
+      validSlow.length > this.cfg.slowWindowMinutes
+        ? validSlow.slice(validSlow.length - this.cfg.slowWindowMinutes)
+        : validSlow;
+
+    this.oneSecBars.clear();
+    for (const [sec, price] of validBars) {
+      this.oneSecBars.set(sec, price);
+    }
+    const nowSec = Math.floor(nowMs / 1000);
+    if (Number.isFinite(nowSec)) {
+      this.pruneOldBars(nowSec);
+    }
+
+    this.ewmaVar10sRaw = state.ewmaVar10sRaw;
+    this.fastReturnCount = state.fastReturnCount;
+    this.slowSqReturns.length = 0;
+    for (const v of trimmedSlow) this.slowSqReturns.push(v);
+
+    this.lastProcessedSec =
+      state.lastProcessedSec !== null && Number.isInteger(state.lastProcessedSec)
+        ? state.lastProcessedSec
+        : validBars.length > 0
+          ? validBars[validBars.length - 1]![0]
+          : null;
+    this.lastAcceptedPrice =
+      state.lastAcceptedPrice !== null &&
+      Number.isFinite(state.lastAcceptedPrice) &&
+      state.lastAcceptedPrice > 0
+        ? state.lastAcceptedPrice
+        : this.lastProcessedSec !== null
+          ? (this.oneSecBars.get(this.lastProcessedSec) ?? null)
+          : null;
+    this.lastAcceptedTsMs =
+      state.lastAcceptedTsMs !== null && Number.isFinite(state.lastAcceptedTsMs)
+        ? state.lastAcceptedTsMs
+        : this.lastProcessedSec !== null
+          ? this.lastProcessedSec * 1000
+          : null;
+
+    // Reset anchors & prevent bridging across restart gap
+    this.last10sAnchorSec = null;
+    this.last10sAnchorPrice = null;
+    this.last1mAnchorSec = null;
+    this.last1mAnchorPrice = null;
+    this.pendingOutlier = null;
+    this.resetAnchorOnNextTick = true;
+    return true;
   }
 
   public getSnapshot(): VolatilitySnapshot {
