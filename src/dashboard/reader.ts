@@ -428,12 +428,12 @@ function buildEmptyKillSwitches(): DashboardKillSwitch[] {
     },
     {
       id: 'K6_SYNC_P95',
-      shortName: 'K6 同步延迟',
-      rule: '同步 P95 > 2000ms',
+      shortName: 'K6 同步延迟 (14d近似)',
+      rule: '近14天1m聚合近似 P95 > 2000ms（全段精确裁决以 npm run evaluate 为准）',
       status: 'pending',
       valueText: '—',
       thresholdText: '≤ 2000ms',
-      detail: '暂无同步采样',
+      detail: '近14天近似 · 暂无同步采样 · 裁决以 evaluate 为准',
     },
   ];
 }
@@ -1232,12 +1232,13 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
     };
 
     if (hasTable('rounds')) {
+      const outcomeCol = roundCols.has('outcome') ? 'outcome' : 'NULL AS outcome';
       const residCol = roundCols.has('settlement_basis_residual_bps')
         ? 'settlement_basis_residual_bps'
         : 'NULL AS settlement_basis_residual_bps';
       const rRows = db
         .prepare(
-          `SELECT round_id, utc_day, starts_at_ms, s0, end_price, ends_at_ms, resolved_at_ms, fee_rate_bps, ${residCol}
+          `SELECT round_id, utc_day, starts_at_ms, s0, end_price, ${outcomeCol}, ends_at_ms, resolved_at_ms, fee_rate_bps, ${residCol}
            FROM rounds ORDER BY starts_at_ms ASC`,
         )
         .all() as Array<Record<string, unknown>>;
@@ -1255,7 +1256,9 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
         });
         if (startsAtMs >= epochStartMs) {
           cleanRoundCount++;
-          cleanRoundStartsAtMs.push(startsAtMs);
+          if (r.outcome !== null && r.outcome !== undefined) {
+            cleanRoundStartsAtMs.push(startsAtMs);
+          }
           cleanObservedDaysSet.add(utcDay);
           if (r.settlement_basis_residual_bps !== null) {
             const v = Number(r.settlement_basis_residual_bps);
@@ -1694,9 +1697,8 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
     const k2Kill = coreKillById.get('K2_MARKOUT_FAST_KILL')!.triggeredOrPassed;
     const k2Warn =
       !k2Kill &&
-      (primaryM5Gross.length >= 15 || primaryM15Gross.length >= 15) &&
-      ((Number.isFinite(m5Boot.estimate) && m5Boot.estimate < 0) ||
-        (Number.isFinite(m15Boot.estimate) && m15Boot.estimate < 0));
+      ((primaryM5Gross.length >= 15 && Number.isFinite(m5Boot.estimate) && m5Boot.estimate < 0) ||
+        (primaryM15Gross.length >= 15 && Number.isFinite(m15Boot.estimate) && m15Boot.estimate < 0));
     const k2Status: SemanticStatus = k2Kill
       ? 'kill'
       : primaryM5Gross.length === 0 && primaryM15Gross.length === 0
@@ -1825,12 +1827,12 @@ export function readDashboardSnapshot(options: DashboardReaderOptions): Dashboar
       },
       {
         id: 'K6_SYNC_P95',
-        shortName: 'K6 同步延迟',
-        rule: '同步 P95 > 2000ms',
+        shortName: 'K6 同步延迟 (14d近似)',
+        rule: '近14天1m聚合近似 P95 > 2000ms（全段精确裁决以 npm run evaluate 为准）',
         status: k6Status,
         valueText: syncP95Ms !== null ? `${syncP95Ms.toFixed(0)}ms` : '—',
         thresholdText: '≤ 2000ms',
-        detail: `样本 n=${syncSampleCount} | P50=${syncP50Ms !== null ? `${syncP50Ms.toFixed(0)}ms` : '—'}`,
+        detail: `近14天近似 n=${syncSampleCount} | P50=${syncP50Ms !== null ? `${syncP50Ms.toFixed(0)}ms` : '—'} | 裁决以 evaluate 为准`,
       },
     ];
 

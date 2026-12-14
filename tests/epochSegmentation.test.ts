@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import {
+  evaluateCoreDecisionGates,
   evaluateDecisionGates,
   formatDecisionReportMarkdown,
 } from '../src/analytics/decisionGates.ts';
@@ -529,9 +530,10 @@ describe('Sample Epoch Segmentation (2026-12-14T16:37:00+08:00 / deploy 57798da)
         });
         for (let extra = 1; extra < MIN_ROUNDS_PER_VALID_DAY; extra++) {
           const rs = cleanStart + extra * 300_000;
+          const padId = `clean_d${cd}_pad_${extra}`;
           store.upsertRound({
-            roundId: `clean_d${cd}_pad_${extra}`,
-            marketId: `m_clean_d${cd}_pad_${extra}`,
+            roundId: padId,
+            marketId: `m_${padId}`,
             symbol: 'BTCUSDT',
             startsAtMs: rs,
             endsAtMs: rs + 300_000,
@@ -542,6 +544,7 @@ describe('Sample Epoch Segmentation (2026-12-14T16:37:00+08:00 / deploy 57798da)
             priceFeedProvider: 'CHAINLINK',
             utcDay: toUtcDay(rs),
           });
+          store.resolveRound(padId, 100_050, 'UP', rs + 301_000);
         }
         for (let k = 0; k < 60; k++) {
           store.recordSyncTelemetry({
@@ -957,11 +960,12 @@ describe('Sample Epoch Segmentation (2026-12-14T16:37:00+08:00 / deploy 57798da)
         2,
       );
 
-      // Persist the exact same rounds to SQLite and verify reader vs decisionGates match identically
+      // Persist the exact same resolved rounds to SQLite and verify reader vs decisionGates match identically
       for (let idx = 0; idx < starts.length; idx++) {
         const s = starts[idx]!;
+        const rid = `p1c_r_${idx}`;
         store.upsertRound({
-          roundId: `p1c_r_${idx}`,
+          roundId: rid,
           marketId: `m_${idx}`,
           symbol: 'BTCUSDT',
           startsAtMs: s,
@@ -972,6 +976,7 @@ describe('Sample Epoch Segmentation (2026-12-14T16:37:00+08:00 / deploy 57798da)
           priceFeedProvider: 'CHAINLINK',
           utcDay: toUtcDay(s),
         });
+        store.resolveRound(rid, 100_050, 'UP', s + 301_000);
       }
 
       const checkNow = EPOCH_START_MS + 4 * MS_PER_DAY - 1000;
@@ -1074,9 +1079,10 @@ describe('Sample Epoch Segmentation (2026-12-14T16:37:00+08:00 / deploy 57798da)
           const dayStart = EPOCH_START_MS + d * MS_PER_DAY;
           for (let r = 0; r < MIN_ROUNDS_PER_VALID_DAY; r++) {
             const rs = dayStart + r * 300_000;
+            const rid = `k5_d${d}_r${r}`;
             store.upsertRound({
-              roundId: `k5_d${d}_r${r}`,
-              marketId: `m_k5_d${d}_r${r}`,
+              roundId: rid,
+              marketId: `m_${rid}`,
               symbol: 'BTCUSDT',
               startsAtMs: rs,
               endsAtMs: rs + 300_000,
@@ -1086,6 +1092,7 @@ describe('Sample Epoch Segmentation (2026-12-14T16:37:00+08:00 / deploy 57798da)
               priceFeedProvider: 'CHAINLINK',
               utcDay: toUtcDay(rs),
             });
+            store.resolveRound(rid, 100_050, 'UP', rs + 301_000);
           }
         }
         // 20 resolved primary triggers (< 30)
@@ -1204,6 +1211,10 @@ describe('Sample Epoch Segmentation (2026-12-14T16:37:00+08:00 / deploy 57798da)
                 priceFeedProvider: 'CHAINLINK',
                 utcDay: toUtcDay(rs),
               });
+              // Leave d=0 r=20..29 unresolved until SHADOW_LAT_800MS signals are inserted & resolved as FLAT below
+              if (!(d === 0 && r >= 20 && r < 30)) {
+                store.resolveRound(rid, 100_050, 'UP', rs + 301_000);
+              }
             }
           }
           for (let s = 0; s < 10; s++) {
@@ -1338,6 +1349,315 @@ describe('Sample Epoch Segmentation (2026-12-14T16:37:00+08:00 / deploy 57798da)
         store.close();
         rmSync(dir, { recursive: true, force: true });
       }
+    }
+  });
+
+  it('10) Residual #1 Regression: K2 binds >=80 sample check to each arm separately to prevent cross-arm false kill', () => {
+    const baseInputs = {
+      elapsedDays: 3,
+      calibration: {
+        roundCount: 85,
+        snapshotCount: 425,
+        modelLogLoss: 0.6,
+        marketLogLoss: 0.65,
+        modelBrier: 0.2,
+        marketBrier: 0.22,
+        deltaLogLoss: { estimate: -0.05, ciLow: -0.07, ciHigh: -0.03, probPositive: 0, probNegative: 1, se: 0.01 },
+        deltaBrier: { estimate: -0.02, ciLow: -0.03, ciHigh: -0.01, probPositive: 0, probNegative: 1, se: 0.005 },
+        byTau: [],
+      },
+      gammaFit: {
+        alphaHat: 0,
+        gammaHatUnconstrained: 0.4,
+        gammaFrozen: 0.4,
+        alphaSe: 0.05,
+        gammaSeLaplace: 0.1,
+        gammaSeCluster: 0.1,
+        gammaSe: 0.1,
+        gammaProbGt010: 0.99,
+        trainRounds: 85,
+        trainSnapshots: 425,
+        converged: true,
+      },
+      primaryResolvedTriggerCount: 85,
+      primaryFilledCount: 85,
+      primaryEvBootstrap: { estimate: 0.05, ciLow: 0.02, ciHigh: 0.08, probPositive: 0.99, probNegative: 0.01, se: 0.015 },
+      shadow800msEv: 0.01,
+      syncSampleCount: 200,
+      syncP95Ms: 120,
+    };
+
+    const healthyBoot = { estimate: 0.03, ciLow: 0.01, ciHigh: 0.05, probPositive: 0.99, probNegative: 0.01, se: 0.01 };
+    const negBoot = { estimate: -0.06, ciLow: -0.09, ciHigh: -0.03, probPositive: 0.0, probNegative: 1.0, se: 0.015 };
+
+    // A) m5Count=85 (healthy) + m15Count=12 (<80, strongly negative CI_hi < 0) => MUST NOT KILL!
+    const crossA = evaluateCoreDecisionGates({
+      ...baseInputs,
+      m5Count: 85,
+      m15Count: 12,
+      markout5sGrossBootstrap: healthyBoot,
+      markout15sGrossBootstrap: negBoot,
+    });
+    const k2A = crossA.killSwitches.find((k) => k.id === 'K2_MARKOUT_FAST_KILL')!;
+    assert.equal(k2A.evaluated, true);
+    assert.equal(k2A.triggeredOrPassed, false, 'm5>=80 must NOT unlock m15<80 to trigger K2 kill');
+    assert.equal(crossA.verdict, 'CONTINUE_PAPER');
+
+    // B) m15Count=85 (healthy) + m5Count=12 (<80, strongly negative CI_hi < 0) => MUST NOT KILL!
+    const crossB = evaluateCoreDecisionGates({
+      ...baseInputs,
+      m5Count: 12,
+      m15Count: 85,
+      markout5sGrossBootstrap: negBoot,
+      markout15sGrossBootstrap: healthyBoot,
+    });
+    const k2B = crossB.killSwitches.find((k) => k.id === 'K2_MARKOUT_FAST_KILL')!;
+    assert.equal(k2B.evaluated, true);
+    assert.equal(k2B.triggeredOrPassed, false, 'm15>=80 must NOT unlock m5<80 to trigger K2 kill');
+    assert.equal(crossB.verdict, 'CONTINUE_PAPER');
+
+    // C) Same arm reaches >=80 with CI_hi < 0 => MUST KILL (both m5 and m15 verified independently)
+    const killM5 = evaluateCoreDecisionGates({
+      ...baseInputs,
+      m5Count: 80,
+      m15Count: 12,
+      markout5sGrossBootstrap: negBoot,
+      markout15sGrossBootstrap: healthyBoot,
+    });
+    assert.equal(killM5.killSwitches.find((k) => k.id === 'K2_MARKOUT_FAST_KILL')!.triggeredOrPassed, true);
+    assert.equal(killM5.verdict, 'KILL');
+
+    const killM15 = evaluateCoreDecisionGates({
+      ...baseInputs,
+      m5Count: 12,
+      m15Count: 80,
+      markout5sGrossBootstrap: healthyBoot,
+      markout15sGrossBootstrap: negBoot,
+    });
+    assert.equal(killM15.killSwitches.find((k) => k.id === 'K2_MARKOUT_FAST_KILL')!.triggeredOrPassed, true);
+    assert.equal(killM15.verdict, 'KILL');
+
+    // D) End-to-end SQLite verification: 85 filled trades with 85 positive m5 (+0.03) and 15 negative m15 (-0.08)
+    // Both evaluateDecisionGates and readDashboardSnapshot MUST agree: NO KILL!
+    const dir = mkdtempSync(join(tmpdir(), 'epoch-k2-crossarm-'));
+    const dbPath = join(dir, 'k2_crossarm.sqlite');
+    const store = new StrategyStore(dbPath);
+    try {
+      for (let i = 0; i < 85; i++) {
+        const rs = EPOCH_START_MS + i * 300_000;
+        seedRoundWithSignalAndCal({
+          store,
+          roundId: `k2_xarm_${i}`,
+          startsAtMs: rs,
+          t0Ms: rs + 120_000,
+          outcome: 'UP',
+          side: 'UP',
+          t0Ask: 0.45,
+          markout5sGross: 0.03,
+          markout15sGross: i < 15 ? -0.08 : undefined,
+        });
+      }
+      const report = evaluateDecisionGates(store, {
+        nowMs: EPOCH_START_MS + MS_PER_DAY,
+        bootstrapReplicates: 300,
+      });
+      const snap = readDashboardSnapshot({
+        dbPath,
+        jsonlDir: join(dir, 'none'),
+        nowMs: EPOCH_START_MS + MS_PER_DAY,
+        bootstrapReplicates: 300,
+      });
+      const rk2 = report.killSwitches.find((k) => k.id === 'K2_MARKOUT_FAST_KILL')!;
+      const dk2 = snap.calibration.killSwitches.find((k) => k.id === 'K2_MARKOUT_FAST_KILL')!;
+      assert.equal(rk2.evaluated, true);
+      assert.equal(rk2.triggeredOrPassed, false);
+      assert.notEqual(dk2.status, 'kill');
+      assert.equal(report.verdict, 'CONTINUE_PAPER');
+      assert.equal(snap.calibration.verdict, 'CONTINUE_PAPER');
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('11) Residual #3 Regression: elapsedDays counts ONLY resolved rounds (outcome IS NOT NULL) identically in store, decisionGates, and reader', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'epoch-outcome-filter-'));
+    const dbPath = join(dir, 'outcome_filter.sqlite');
+    const store = new StrategyStore(dbPath);
+    try {
+      // Day 0: 200 UNSETTLED rounds (outcome IS NULL) -> MUST NOT count as a valid day!
+      for (let i = 0; i < 200; i++) {
+        const rs = EPOCH_START_MS + i * 300_000;
+        store.upsertRound({
+          roundId: `unsettled_d0_${i}`,
+          marketId: `m_unsettled_d0_${i}`,
+          symbol: 'BTCUSDT',
+          startsAtMs: rs,
+          endsAtMs: rs + 300_000,
+          s0: 100_000,
+          feeRateBps: 200,
+          delayMs: 150,
+          priceFeedProvider: 'CHAINLINK',
+          utcDay: toUtcDay(rs),
+        });
+      }
+      // Day 1: 143 RESOLVED rounds + 50 UNSETTLED rounds (total 193 >= 144, resolved 143 < 144) -> STILL 0 valid days!
+      for (let i = 0; i < 193; i++) {
+        const rs = EPOCH_START_MS + MS_PER_DAY + i * 300_000;
+        const rid = `mixed_d1_${i}`;
+        store.upsertRound({
+          roundId: rid,
+          marketId: `m_${rid}`,
+          symbol: 'BTCUSDT',
+          startsAtMs: rs,
+          endsAtMs: rs + 300_000,
+          s0: 100_000,
+          feeRateBps: 200,
+          delayMs: 150,
+          priceFeedProvider: 'CHAINLINK',
+          utcDay: toUtcDay(rs),
+        });
+        if (i < 143) {
+          store.resolveRound(rid, 100_050, 'UP', rs + 301_000);
+        }
+      }
+
+      const checkNow = EPOCH_START_MS + 2 * MS_PER_DAY;
+      assert.equal(store.getRoundStartsAtMs({ minTsMs: EPOCH_START_MS }).length, 143);
+
+      const reportBefore = evaluateDecisionGates(store, { nowMs: checkNow, bootstrapReplicates: 100 });
+      const snapBefore = readDashboardSnapshot({
+        dbPath,
+        jsonlDir: join(dir, 'none'),
+        nowMs: checkNow,
+        bootstrapReplicates: 100,
+      });
+      assert.equal(reportBefore.elapsedDays, 0);
+      assert.equal(snapBefore.calibration.elapsedDays, 0);
+
+      // Resolve 1 more round on Day 1 (now 144 resolved on Day 1, 0 resolved on Day 0) => elapsedDays becomes 1!
+      store.resolveRound('mixed_d1_143', 99_950, 'DOWN', EPOCH_START_MS + MS_PER_DAY + 143 * 300_000 + 301_000);
+      assert.equal(store.getRoundStartsAtMs({ minTsMs: EPOCH_START_MS }).length, 144);
+
+      const reportAfter = evaluateDecisionGates(store, { nowMs: checkNow, bootstrapReplicates: 100 });
+      const snapAfter = readDashboardSnapshot({
+        dbPath,
+        jsonlDir: join(dir, 'none'),
+        nowMs: checkNow,
+        bootstrapReplicates: 100,
+      });
+      assert.equal(reportAfter.elapsedDays, 1);
+      assert.equal(snapAfter.calibration.elapsedDays, 1);
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('12) Residual #2 & #4 Regression: walkForward syncGateMeasureDays uses computeCleanElapsedDays & dashboard K6 clearly labels 14d approximation', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'epoch-wf-syncgate-'));
+    const dbPath = join(dir, 'wf_syncgate.sqlite');
+    const store = new StrategyStore(dbPath);
+    try {
+      // Seed 7 distinct clean UTC days (Dec 15..21) each with ONLY 10 resolved rounds (<144) + 200 low-lag sync samples
+      const baseStartMs = Date.UTC(2026, 11, 15, 0, 0, 0);
+      for (let d = 0; d < 7; d++) {
+        const dayStartMs = baseStartMs + d * MS_PER_DAY;
+        const utcDay = toUtcDay(dayStartMs);
+        for (let r = 0; r < 10; r++) {
+          const rs = dayStartMs + r * 300_000;
+          const rid = `sparse_d${d}_r${r}`;
+          store.upsertRound({
+            roundId: rid,
+            marketId: `m_${rid}`,
+            symbol: 'BTCUSDT',
+            startsAtMs: rs,
+            endsAtMs: rs + 300_000,
+            s0: 100_000,
+            feeRateBps: 200,
+            delayMs: 150,
+            priceFeedProvider: 'CHAINLINK',
+            utcDay,
+          });
+          store.resolveRound(rid, 100_050, 'UP', rs + 301_000);
+        }
+        for (let s = 0; s < 30; s++) {
+          store.recordSyncTelemetry({
+            tsMs: dayStartMs + s * 1000,
+            utcDay,
+            roundId: `sparse_d${d}_r0`,
+            binanceTickAgeMs: 20,
+            predictBookAgeMs: 100,
+            crossFeedSkewMs: 100,
+            syncLagMs: 100,
+          });
+        }
+      }
+      store.flushSyncTelemetry();
+
+      // Old getObservedUtcDays saw 7 distinct days and froze syncGate early; computeCleanElapsedDays returns 0 -> MUST NOT freeze!
+      const sparseFreeze = runDailyWalkForwardFreeze(
+        store,
+        '2026-12-22',
+        Date.UTC(2026, 11, 22, 0, 0, 0),
+      );
+      assert.equal(sparseFreeze.record.syncGateFrozen, false);
+      assert.equal(sparseFreeze.record.syncGateMs, STRATEGY_SPEC_V2_1.trigger.syncGateHardCapMs);
+
+      // Now populate 7 full valid completed 24h epoch-day buckets (starting at EPOCH_START_MS) with 144 resolved rounds each
+      for (let d = 0; d < 7; d++) {
+        const bucketStart = EPOCH_START_MS + d * MS_PER_DAY;
+        for (let r = 0; r < MIN_ROUNDS_PER_VALID_DAY; r++) {
+          const rs = bucketStart + r * 300_000;
+          const rid = `full_b${d}_r${r}`;
+          store.upsertRound({
+            roundId: rid,
+            marketId: `m_${rid}`,
+            symbol: 'BTCUSDT',
+            startsAtMs: rs,
+            endsAtMs: rs + 300_000,
+            s0: 100_000,
+            feeRateBps: 200,
+            delayMs: 150,
+            priceFeedProvider: 'CHAINLINK',
+            utcDay: toUtcDay(rs),
+          });
+          store.resolveRound(rid, 100_050, 'UP', rs + 301_000);
+        }
+      }
+
+      // On 2026-12-22T00:00:00Z, all 7 completed 24h buckets [Dec 14 08:37Z .. Dec 21 08:37Z) are strictly < 2026-12-22T00:00Z!
+      const fullFreeze = runDailyWalkForwardFreeze(
+        store,
+        '2026-12-22',
+        Date.UTC(2026, 11, 22, 0, 0, 0),
+      );
+      assert.equal(fullFreeze.record.syncGateFrozen, true);
+      assert.equal(fullFreeze.record.syncGateMs, 250);
+
+      // Residual #4: Dashboard K6 explicitly labels 14-day approximation & evaluate authoritative
+      const snap = readDashboardSnapshot({
+        dbPath,
+        jsonlDir: join(dir, 'none'),
+        nowMs: Date.UTC(2026, 11, 22, 0, 0, 0),
+        bootstrapReplicates: 100,
+      });
+      const k6 = snap.calibration.killSwitches.find((k) => k.id === 'K6_SYNC_P95')!;
+      assert.ok(k6.shortName.includes('14d近似'));
+      assert.ok(k6.rule.includes('14天') && k6.rule.includes('evaluate'));
+      assert.ok(k6.detail.includes('14天近似') && k6.detail.includes('evaluate'));
+
+      const emptySnap = readDashboardSnapshot({
+        dbPath: join(dir, 'missing.sqlite'),
+        jsonlDir: join(dir, 'none'),
+      });
+      const emptyK6 = emptySnap.calibration.killSwitches.find((k) => k.id === 'K6_SYNC_P95')!;
+      assert.ok(emptyK6.shortName.includes('14d近似'));
+      assert.ok(emptyK6.rule.includes('14天') && emptyK6.rule.includes('evaluate'));
+      assert.ok(emptyK6.detail.includes('14天近似') && emptyK6.detail.includes('evaluate'));
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

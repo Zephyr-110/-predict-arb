@@ -29,8 +29,11 @@ export function HealthBar({ health, lastUpdatedAt }: HealthBarProps) {
         </span>
       </div>
 
-      <div className="health-item">
-        <span className="metric-label">同步延迟 P95</span>
+      <div
+        className="health-item"
+        title="近14天1m聚合近似值（保护2C4G内存，不解析全历史明细）；全干净段精确 K6 裁决请以 npm run evaluate 为准"
+      >
+        <span className="metric-label">同步延迟 P95 (14d近似)</span>
         <span className="health-val mono">
           <span className={`dot is-${health.syncStatus}`} />
           {health.syncP95Ms !== null ? `${health.syncP95Ms.toFixed(0)} ms` : '—'}

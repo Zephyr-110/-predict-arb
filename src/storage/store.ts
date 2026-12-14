@@ -1746,11 +1746,13 @@ export class StrategyStore {
   }
 
   /**
-   * Return sorted `starts_at_ms` timestamps for all rounds matching an optional epoch filter.
-   * Used by `computeCleanElapsedDays` so `decisionGates` and `reader` compute identical `elapsedDays`.
+   * Return sorted `starts_at_ms` timestamps for resolved rounds (`outcome IS NOT NULL`)
+   * matching an optional epoch filter.
+   * Used by `computeCleanElapsedDays` so `decisionGates`, `walkForward`, and `reader`
+   * compute identical `elapsedDays` without counting unsettled/expired rounds.
    */
   public getRoundStartsAtMs(filter?: TimestampRangeFilter): number[] {
-    const clauses: string[] = [];
+    const clauses: string[] = ['outcome IS NOT NULL'];
     const params: number[] = [];
     if (filter?.minTsMs !== undefined) {
       clauses.push('starts_at_ms >= ?');
@@ -1760,10 +1762,7 @@ export class StrategyStore {
       clauses.push('starts_at_ms < ?');
       params.push(filter.maxTsMsExclusive);
     }
-    const sql =
-      clauses.length > 0
-        ? `SELECT starts_at_ms FROM rounds WHERE ${clauses.join(' AND ')} ORDER BY starts_at_ms ASC`
-        : `SELECT starts_at_ms FROM rounds ORDER BY starts_at_ms ASC`;
+    const sql = `SELECT starts_at_ms FROM rounds WHERE ${clauses.join(' AND ')} ORDER BY starts_at_ms ASC`;
     const rows = this.db.prepare(sql).all(...params) as Array<{ starts_at_ms: number }>;
     return rows.map((r) => Number(r.starts_at_ms));
   }

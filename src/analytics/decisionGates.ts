@@ -184,13 +184,17 @@ export function evaluateCoreDecisionGates(inputs: CoreDecisionGateInputs): CoreD
   const k1Evaluated = elapsedDays >= kCfg.calibrationMinDays && calibration.roundCount > 0;
   const k1Triggered = k1Evaluated && calibration.deltaLogLoss.ciLow > 0;
 
-  const k2Evaluated =
-    primaryFilledCount >= kCfg.markoutFastKillMinTrades &&
-    (m5Count >= kCfg.markoutFastKillMinTrades || m15Count >= kCfg.markoutFastKillMinTrades);
+  const k2MinTrades = kCfg.markoutFastKillMinTrades;
+  const k2M5Eligible = primaryFilledCount >= k2MinTrades && m5Count >= k2MinTrades;
+  const k2M15Eligible = primaryFilledCount >= k2MinTrades && m15Count >= k2MinTrades;
+  const k2Evaluated = k2M5Eligible || k2M15Eligible;
   const k2Triggered =
-    k2Evaluated &&
-    ((Number.isFinite(markout15sGrossBootstrap.ciHigh) && markout15sGrossBootstrap.ciHigh < 0) ||
-      (Number.isFinite(markout5sGrossBootstrap.ciHigh) && markout5sGrossBootstrap.ciHigh < 0));
+    (k2M5Eligible &&
+      Number.isFinite(markout5sGrossBootstrap.ciHigh) &&
+      markout5sGrossBootstrap.ciHigh < 0) ||
+    (k2M15Eligible &&
+      Number.isFinite(markout15sGrossBootstrap.ciHigh) &&
+      markout15sGrossBootstrap.ciHigh < 0);
 
   const k3Evaluated = elapsedDays >= kCfg.gammaMinDays && gammaFit.trainRounds > 0;
   const k3Triggered = k3Evaluated && gammaFit.gammaProbGt010 < kCfg.gammaMinProb;
@@ -217,7 +221,7 @@ export function evaluateCoreDecisionGates(inputs: CoreDecisionGateInputs): CoreD
       name: '80笔成交 markout 快杀',
       evaluated: k2Evaluated,
       triggeredOrPassed: k2Triggered,
-      detail: `filled=${primaryFilledCount}/${kCfg.markoutFastKillMinTrades}, m5=${fmt(markout5sGrossBootstrap.estimate, 5)} (CI_hi=${fmt(markout5sGrossBootstrap.ciHigh, 5)}), m15=${fmt(markout15sGrossBootstrap.estimate, 5)} (CI_hi=${fmt(markout15sGrossBootstrap.ciHigh, 5)})`,
+      detail: `filled=${primaryFilledCount}/${k2MinTrades}, m5(n=${m5Count})=${fmt(markout5sGrossBootstrap.estimate, 5)} (CI_hi=${fmt(markout5sGrossBootstrap.ciHigh, 5)}), m15(n=${m15Count})=${fmt(markout15sGrossBootstrap.estimate, 5)} (CI_hi=${fmt(markout15sGrossBootstrap.ciHigh, 5)})`,
     },
     {
       id: 'K3_GAMMA_COLLAPSE',

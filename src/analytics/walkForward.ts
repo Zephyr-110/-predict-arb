@@ -1,4 +1,8 @@
-import { EPOCH_START_MS, type TimestampRangeFilter } from '../config/epoch.ts';
+import {
+  computeCleanElapsedDays,
+  EPOCH_START_MS,
+  type TimestampRangeFilter,
+} from '../config/epoch.ts';
 import { STRATEGY_SPEC_V2_1 } from '../config/specV21.ts';
 import { evaluateMomentumFirewallActivation } from '../engine/trigger.ts';
 import {
@@ -245,7 +249,7 @@ export function runDailyWalkForwardFreeze(
   store: StrategyStore,
   targetUtcDay: string,
   frozenAtMs: number,
-  options?: { epochStartMs?: number },
+  options?: { epochStartMs?: number; minRoundsPerValidDay?: number },
 ): {
   record: DailyParamsRecord;
   fusion: FusionParams;
@@ -278,14 +282,26 @@ export function runDailyWalkForwardFreeze(
 
   // P2-2 + P0: Strictly query prior CLEAN-epoch daily_params (`utc_day < targetUtcDay` & `epoch_start_ms >= epochStartMs`)
   const priorParams = store.getLatestDailyParams(targetUtcDay, cleanFilter);
-  const observedDays = store.getObservedUtcDays(cleanFilter).filter((d) => d < targetUtcDay);
+  const targetDayStartMs = Date.parse(`${targetUtcDay}T00:00:00.000Z`);
+  const elapsedEvalNowMs = Number.isFinite(targetDayStartMs)
+    ? Math.min(frozenAtMs, targetDayStartMs)
+    : frozenAtMs;
+  const priorCleanRoundStartsAtMs = store.getRoundStartsAtMs({
+    minTsMs: epochStartMs,
+    maxTsMsExclusive: elapsedEvalNowMs,
+  });
+  const { elapsedDays: cleanElapsedDays } = computeCleanElapsedDays(priorCleanRoundStartsAtMs, {
+    nowMs: elapsedEvalNowMs,
+    epochStartMs,
+    minRoundsPerValidDay: options?.minRoundsPerValidDay,
+  });
   let syncGateMs: number = STRATEGY_SPEC_V2_1.trigger.syncGateHardCapMs;
   let syncGateFrozen = false;
 
   if (priorParams?.syncGateFrozen) {
     syncGateMs = priorParams.syncGateMs;
     syncGateFrozen = true;
-  } else if (observedDays.length >= STRATEGY_SPEC_V2_1.trigger.syncGateMeasureDays) {
+  } else if (cleanElapsedDays >= STRATEGY_SPEC_V2_1.trigger.syncGateMeasureDays) {
     const lagSamples = store.getSyncLagSamples(targetUtcDay, cleanFilter);
     if (lagSamples.length >= 50) {
       const p95 = quantile(lagSamples, 0.95);

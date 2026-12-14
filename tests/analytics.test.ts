@@ -154,8 +154,9 @@ describe('Walk-Forward Calibration, Cluster Bootstrap & Decision Gates', () => {
         const utcDay = new Date(dayStartMs).toISOString().slice(0, 10);
         for (let r = 0; r < MIN_ROUNDS_PER_VALID_DAY; r++) {
           const startsAtMs = dayStartMs + r * 300_000;
+          const rid = `r_${d}_${r}`;
           store.upsertRound({
-            roundId: `r_${d}_${r}`,
+            roundId: rid,
             marketId: `m_${d}_${r}`,
             symbol: 'BTCUSDT',
             startsAtMs,
@@ -166,6 +167,7 @@ describe('Walk-Forward Calibration, Cluster Bootstrap & Decision Gates', () => {
             priceFeedProvider: 'CHAINLINK',
             utcDay,
           });
+          store.resolveRound(rid, 100_050, 'UP', startsAtMs + 301_000);
         }
         for (let k = 0; k < 10; k++) {
           store.recordSyncTelemetry({

@@ -219,7 +219,7 @@ export function CalibrationPanel({ calibration }: CalibrationPanelProps) {
       <div className="kills-block">
         <div className="table-block-head">
           <span className="chart-title">判死门（6 条 · 任一红灯即 KILL）</span>
-          <span className="chart-sub mono">绿正常 · 黄接近阈值 · 红判死触发</span>
+          <span className="chart-sub mono">绿正常 · 黄接近阈值 · 红判死触发 · K6 为14d近似，最终裁决以 evaluate 为准</span>
         </div>
 
         <div className="kills-grid">
